@@ -39,6 +39,7 @@ _CPP = r"""
 void da2_krec(at::Tensor kpay, at::Tensor k_idx, at::Tensor k_val, at::Tensor rex, at::Tensor cpe,
               at::Tensor krec);
 void da2_tiles(at::Tensor kpay, at::Tensor tb);
+void da2_tiles_dr(at::Tensor krec, at::Tensor tb);
 void da2_dw(at::Tensor bank, at::Tensor dv, int64_t dv_step_rows, at::Tensor krec, at::Tensor tb,
             int64_t ti, int64_t P, int64_t C, int64_t K, int64_t nw, int64_t rs,
             at::Tensor snapc, at::Tensor segbuf, at::Tensor segb, int64_t sb_step, int64_t sf_full);
@@ -263,6 +264,41 @@ __global__ void __launch_bounds__(256) da2_tiles_kernel(
             while (fwd < n && !(static_cast<uint32_t>(kp[fwd]) & kFirst)) ++fwd;
             r = (fwd - j < j - back) ? fwd : back;
         }
+    }
+    tb[i] = r;
+}
+
+// Document-reset tiles: as da2_tiles, snapped at SLOT-RUN starts (a valid record whose slot differs from its
+// predecessor's, or a padding record: its own group), read from the records (word 1 = slot): every (slot, seg) group of
+// one slot lands in one warp tile, so a group's raw-row read precedes the slot's stored group in program order. Slot
+// runs hold at most C entries (distinct slots per token), so the walks are bounded.
+__global__ void __launch_bounds__(256) da2_tiles_dr_kernel(
+    const uint4* __restrict__ krec, int32_t* __restrict__ tb, int64_t total, int n, int TU) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t chunk = i / (TU + 1);
+    const int t = static_cast<int>(i % (TU + 1));
+    const int j = static_cast<int>(static_cast<int64_t>(t) * n / TU);
+    const uint4* kr = krec + chunk * n;
+    auto run_first = [&](int q) -> bool {
+        if (q <= 0) return true;
+        const uint4 a = __ldg(kr + q), b = __ldg(kr + q - 1);
+        if ((a.x | b.x) & kInvalid) return (a.x & kFirst) != 0u;
+        return a.y != b.y;
+    };
+    int r;
+    if (j <= 0) {
+        r = 0;
+    } else if (j >= n) {
+        r = n;
+    } else if (run_first(j)) {
+        r = j;
+    } else {
+        int back = j - 1;
+        while (back > 0 && !run_first(back)) --back;
+        int fwd = j + 1;
+        while (fwd < n && !run_first(fwd)) ++fwd;
+        r = (fwd - j < j - back) ? fwd : back;
     }
     tb[i] = r;
 }
@@ -1105,6 +1141,23 @@ void da2_krec(at::Tensor kpay, at::Tensor k_idx, at::Tensor k_val, at::Tensor re
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void da2_tiles_dr(at::Tensor krec, at::Tensor tb) {
+    const at::cuda::CUDAGuard guard(krec.device());
+    TORCH_CHECK(krec.dim() == 3 && krec.size(2) == 4 && krec.is_contiguous() && krec.scalar_type() == at::kInt &&
+                reinterpret_cast<uintptr_t>(krec.data_ptr()) % 16 == 0, "da2_tiles_dr: krec int32 [N, n, 4], aligned");
+    TORCH_CHECK(tb.dim() == 2 && tb.is_contiguous() && tb.scalar_type() == at::kInt &&
+                tb.size(0) == krec.size(0) && tb.size(1) >= 2, "da2_tiles_dr: tb int32 [N, TU + 1]");
+    const int64_t N = krec.size(0);
+    const int n = static_cast<int>(krec.size(1));
+    const int TU = static_cast<int>(tb.size(1)) - 1;
+    const int64_t total = N * (TU + 1);
+    if (total == 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    da2_tiles_dr_kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(krec.data_ptr<int32_t>()), tb.data_ptr<int32_t>(), total, n, TU);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void da2_tiles(at::Tensor kpay, at::Tensor tb) {
     const at::cuda::CUDAGuard guard(kpay.device());
     TORCH_CHECK(kpay.dim() == 2 && kpay.is_contiguous() && kpay.scalar_type() == at::kInt,
@@ -1395,7 +1448,8 @@ def _module():
         "sdm_mover_da2",
         cpp_sources=_CPP,
         cuda_sources=_CUDA,
-        functions=("da2_krec", "da2_tiles", "da2_dw", "da2_qrec", "da2_dot_reduce", "da2_segb", "da2_gds2"),
+        functions=("da2_krec", "da2_tiles", "da2_dw", "da2_qrec", "da2_dot_reduce", "da2_segb", "da2_gds2",
+                   "da2_tiles_dr"),
         extra_cuda_cflags=("-O3", "-lineinfo"),
     )
 
@@ -1490,6 +1544,14 @@ def build_krec(spay_k, k_idx, k_val, rex, cpe):
     _module().da2_krec(spay_k, k_idx.contiguous(), k_val.contiguous(), rex.contiguous(),
                        cpe.contiguous(), krec)
     return krec
+
+
+def build_tiles_dr(krec, tiles: int):
+    """Tile bounds [N, tiles + 1] snapped at slot-run starts (document reset: every (slot, seg) group of a slot in one
+    warp tile); krec [N, n, 4] int32."""
+    tb = torch.empty(krec.shape[0], tiles + 1, device=krec.device, dtype=torch.int32)
+    _module().da2_tiles_dr(krec, tb)
+    return tb
 
 
 def build_tiles(spay_k, tiles: int):
@@ -1587,7 +1649,7 @@ def make_gds(bank, grad_bank, grad_readings, spay_q, qrec, d_q_w, *, chunk_size,
 
 
 def make_dw(bank, delta_v, spay_k, krec, *, chunk_size, num_parallel, steps, snapshot=None, tiles_k=None,
-            segb_k=None, snapshot_quant="none", payload=None, scale=None, valid_tokens=None):
+            segb_k=None, snapshot_quant="none", payload=None, scale=None, valid_tokens=None, dr=None):
     """Step launcher of the DW mover. delta_v: f32 rows of one step or of every step. A snapshot tagged by the forward
     (snapshot._dc_snapc_layout) selects the base-row source: layout 2 (saving forward: the dense compact rows, row
     chunk * n + g of each valid group) or layout 4 (no-grad forward: the bank itself, mover_fx_cuda's bank-direct
@@ -1686,6 +1748,15 @@ def make_dw(bank, delta_v, spay_k, krec, *, chunk_size, num_parallel, steps, sna
         raise RuntimeError("make_dw: a quantized call needs mover_fx_cuda's quantized compact rows (snapshot layout 2 "
                            "written by the DW, quant_choice != 0); memory_ops.refuse_non_native refuses the others")
     fxq = dict(quant=qform, payload=payload, scale=scale) if qdense else {}
+    if dr is not None:
+        # Document reset (dict stale, stale_step, tags, seg, init; forward.forward_steps): only mover_fx_cuda's
+        # bank-direct one-slice unquantized walk, layout 4 (no-grad) or layout 2 written by the DW; refused otherwise.
+        from . import mover_fx_cuda as _fxd
+        if not (modern and not tail and fx_dtype and not qmode and not s16 and _fxd.nsl_of(hd) == 1
+                and (step_bank or (dense and bool(getattr(snapshot, "_dc_snapc_by_dw", False))))):
+            raise RuntimeError("make_dw: document reset needs the bank-direct one-slice DW (layout 4, or layout 2 written "
+                               "by the DW) on the modern backend; the forward refuses other routes")
+        fxq = dict(dr=dr)
 
     # mover_fx_cuda's DW (8-row base-row units, 2D tensor-map boxes for column-sliced heads) when it supports the
     # shape: bitwise this module's dense walk, with the same records, tiles and segb.
@@ -1722,7 +1793,7 @@ def make_dw(bank, delta_v, spay_k, krec, *, chunk_size, num_parallel, steps, sna
         g2 = (_fx.tile_geometry_w2(num_parallel, bank.shape[-1], n, chunk_size, _fx._smem_limit(bank.device),
                                    bank.device, quant=qform)
               if bankb and bank.dtype == torch.bfloat16 and _fx.rows16(bank)   # tails: one slice per warp
-              and _fx.supported(bank, chunk_size, 8, True) else None)
+              and _fx.supported(bank, chunk_size, 8, True) and dr is None else None)
         if g2 is not None:
             nw_c, ppw_c = g2
             K_fx = max(1, -(-n // (nw_c * ppw_c)))
@@ -1741,7 +1812,11 @@ def make_dw(bank, delta_v, spay_k, krec, *, chunk_size, num_parallel, steps, sna
             if qdense:
                 K_fx = _fx.quant_k(bank, chunk_size, qform, False, nw_c, num_parallel, n, K_fx)
             no_segb = bankb and not snapw and not qdense   # the bank-direct DW never reads segb (shape-checked only); writing the dense rows uses its ordinals
-            if K_fx * nw_c == K * nw and ppw_fx == ppw:
+            if dr is not None:
+                # slot-run tiles (every (slot, seg) group of a slot in one warp); segb = their valid-group prefix
+                tb_fx = build_tiles_dr(krec, K_fx * nw_c)
+                segb_fx = tb_fx if no_segb else build_segb(spay_k, tb_fx)
+            elif K_fx * nw_c == K * nw and ppw_fx == ppw:
                 tb_fx = tb
                 segb_fx = tb if no_segb else (segb if dense else build_segb(spay_k, tb))
             else:
@@ -1767,6 +1842,8 @@ def make_dw(bank, delta_v, spay_k, krec, *, chunk_size, num_parallel, steps, sna
         raise RuntimeError("make_dw: mover_fx_cuda declined a quantized call its admission accepted")
     if not modern and fx_launch is None:          # mover_fx_cuda.admits accepted it, and no other CUDA DW exists there
         raise RuntimeError("make_dw: mover_fx_cuda declined a call on the a100 / rtx backend that its admission accepted")
+    if dr is not None and fx_launch is None:
+        raise RuntimeError("make_dw: document reset: mover_fx_cuda's one-slice DW declined the call")
     if tail and fx_launch is None:               # tail shape: this module's DW cannot run it
         raise RuntimeError("make_dw: a tail shape (non-16-byte slices) needs mover_fx_cuda's bank-direct DW")
 

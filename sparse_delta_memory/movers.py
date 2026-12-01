@@ -76,10 +76,11 @@ def read_records(p1):
 
 def make_mover_dw(bank, snapshot, delta_v, slot, cpe, k_val, rex, payload=None, scale=None, *, chunk_size,
                   num_parallel, valid_tokens, snapshot_quant="none", sorted_k=None, krec=None, tiles_k=None,
-                  segb_k=None):
+                  segb_k=None, dr=None):
     """The DW step launcher (the CUDA DW; a call dw_admits declines raises NO_NATIVE_MOVER_MSG: the op refuses it up
     front). krec, tiles_k, segb_k: Phase 1's records and tile bounds for these entries (``phase1_forward(..., beta=...)``),
-    or None."""
+    or None. dr: the document reset's DW arguments (dict stale, stale_step, tags, seg, init; forward.forward_steps), or
+    None (the canonical DW)."""
     # krec: Phase 1's write records, [N, C*W, 4] int32; when given they replace the mover's own record build.
     # Quantized snapshots (fp8 / int4) stay on the CUDA DW, which also quantizes them; the bank update is unchanged.
     # Tails run only on mover_fx_cuda's bank-direct DW (layouts 2 / 4); on layout 0 they raise below.
@@ -107,7 +108,7 @@ def make_mover_dw(bank, snapshot, delta_v, slot, cpe, k_val, rex, payload=None, 
         lambda bk, dv: da2.make_dw(bk, dv, sorted_k, krec, chunk_size=chunk_size, num_parallel=num_parallel,
                                    steps=steps, snapshot=snapshot, tiles_k=tiles_k, segb_k=segb_k,
                                    snapshot_quant=snapshot_quant, payload=payload, scale=scale,
-                                   valid_tokens=valid_tokens),
+                                   valid_tokens=valid_tokens, dr=dr),
         (bank, delta_v), outs={0})
 
 

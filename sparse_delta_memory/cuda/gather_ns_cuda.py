@@ -87,7 +87,8 @@ def _build(l2):
         "sdm_token_gather_dc",
         cpp_sources=_cpp(),
         cuda_sources=_source(l2),
-        functions=("token_gather_dc", "token_gather_dc_plan", "token_gather_dc_step", "token_gather_dc_launch_addr"),
+        functions=("token_gather_dc", "token_gather_dc_plan", "token_gather_dc_step", "token_gather_dc_launch_addr",
+                   "token_gather_dc_plan_dr"),
         extra_cuda_cflags=("-O3",),
     )
 

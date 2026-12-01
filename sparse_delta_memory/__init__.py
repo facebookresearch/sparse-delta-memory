@@ -10,4 +10,4 @@ __all__ = ["SparseDeltaMemory", "SparseDeltaMemoryArgs", "UnsupportedConfigurati
 
 # The single source of the version: pyproject.toml reads it (distribution metadata), and it holds
 # for a checkout or a vendored copy as well.
-__version__ = "2.0.0"
+__version__ = "2.0.1"

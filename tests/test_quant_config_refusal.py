@@ -20,7 +20,8 @@ BF, F32 = torch.bfloat16, torch.float32
 S4_TEMPLATE = (
     "sparse_delta_memory: snapshot_quant={quant!r} on a {dtype} bank with head_dim {hd} is not supported for calls "
     "that may need a backward (column slices {sw} columns wide, not a multiple of 8); native support is planned for "
-    "2.0.1. Supported for such calls: snapshot_quant='fp8' or 'none' with this head_dim, or int4 with a head_dim that "
+    "a later release. Supported for such calls: snapshot_quant='fp8' or 'none' with this head_dim, or int4 with a "
+    "head_dim that "
     "splits into ceil(head_dim / 128) equal column slices whose width is a multiple of 8, e.g. 64, 128, 480, 960, 1024, "
     "2048; calls without a backward (torch.no_grad(), inference) are not limited.")
 # The S4 heads up to 1024 (one slice: 4 mod 8 up to 124; then 2..8 slices whose width is 4 mod 8).
@@ -152,7 +153,7 @@ def test_the_messages(monkeypatch):
             with pytest.raises(mo.UnsupportedConfigurationError) as err:
                 mo.refuse_quant_tail(F32, hd, "int4", 4096, device=CUDA0)
             assert str(err.value) == _s4_msg(hd) and err.value.tail_class == "S4" and isinstance(err.value, ValueError)
-            assert "class" not in str(err.value) and "2.0.1" in str(err.value)
+            assert "class" not in str(err.value) and "planned for a later release" in str(err.value)
         for q in ("fp8", "int4"):
             with pytest.raises(mo.UnsupportedConfigurationError) as err:
                 mo.refuse_quant_tail(BF, 129, q, 4096, device=CUDA0)       # T3 first: QTREF's text

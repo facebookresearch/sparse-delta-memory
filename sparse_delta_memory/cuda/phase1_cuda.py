@@ -40,7 +40,12 @@ a fixed tree. Each cell of ``a`` and ``qk`` has exactly one writer thread, which
 cell's terms in an order fixed by the input; no atomics touch a sum. The peer counts packed
 into ``pos_k`` / ``pos_q`` saturate at 127 (``POS_COUNT_MAX``), and the walks' K-entry budget
 at 255; a saturated count only makes a walk run to its group's head, so results never depend
-on saturation."""
+on saturation.
+
+Document reset (``seg``): groups become the maximal runs of equal (slot, document) in the same stable slot sort (a
+slot's entries are in token order, so its documents are adjacent). Only the scan's head test changes (template flag
+SEG; the canonical instantiations are unchanged); every other quantity, the pair kernels and the Phase-1 backward read
+the payload's head bits, so nothing crosses a document, and a single-document chunk gives the canonical bits."""
 
 from __future__ import annotations
 
@@ -67,6 +72,11 @@ std::vector<at::Tensor> p1_forward(
     at::Tensor repeats, int64_t num_parallel, int64_t stream_offset, int64_t key_bits,
     int64_t valid_last, bool read_groups, int64_t smem_limit,
     at::Tensor beta, int64_t rec_L, int64_t det_fields, bool modern, int64_t sms);
+std::vector<at::Tensor> p1_forward_dr(
+    at::Tensor k_idx, at::Tensor q_idx, at::Tensor k_val, at::Tensor q_val, at::Tensor g,
+    at::Tensor repeats, int64_t num_parallel, int64_t stream_offset, int64_t key_bits,
+    int64_t valid_last, bool read_groups, int64_t smem_limit,
+    at::Tensor beta, int64_t rec_L, int64_t det_fields, bool modern, int64_t sms, at::Tensor seg);
 std::vector<int64_t> p1_pairs_config(int64_t C, int64_t W, int64_t R, int64_t smem_limit);
 """
 
@@ -295,6 +305,9 @@ struct Records {
     int hot_g;
     uint32_t* w2_claim;   // work counter of p1_pairs_w2_kernel, zeroed here (block 0) for its launch after the scan
     uint32_t* w2_elig;    // chunks without a hot mark (p1_pairs_w2_kernel's work beside the hot/cold kernel); zeroed by p1_keys_zw_kernel
+    // Document reset (SEG scan instantiations only; null otherwise): seg [N, C] int32, the document start of every
+    // token (time-major chunk rows).
+    const int32_t* seg;
 };
 
 // Compile-time field sets of the specialized scan instantiations (FS = the call's det_fields, one of the dispatch
@@ -763,7 +776,9 @@ struct ValPack<__nv_bfloat16> {
 // has give FIRST (none before), LAST (none after) and the distance back to FIRST.
 // CL = kScanCl: a cluster of CL CTAs per chunk (CTA r: tile r; rows of exactly CL tiles; SegSum only).
 // FS != 0: the compile-time field set (see kFsKrec ...); FS = 0: the generic kernel.
-template <typename KeyT, typename ValT, bool ALL, typename E, int CL = 1, uint32_t FS = 0>
+// SEG (document reset): groups are maximal runs of equal (slot, document) - the head test also compares the tokens'
+// recs.seg values. With SEG = false the code is the canonical kernel's.
+template <typename KeyT, typename ValT, bool ALL, typename E, int CL = 1, uint32_t FS = 0, bool SEG = false>
 __global__ void __launch_bounds__(kScanThreads, kDetScanMinBlocks) p1_scan_kernel(
     const KeyT* __restrict__ keys, uint32_t* __restrict__ pay, uint4* __restrict__ rec,
     const float* __restrict__ g, const ValT* __restrict__ k_val, const ValT* __restrict__ q_val,
@@ -815,6 +830,20 @@ __global__ void __launch_bounds__(kScanThreads, kDetScanMinBlocks) p1_scan_kerne
     // pass 2 finds the next FIRST of a kind row without bitmasks).
     uint32_t aft[kScanItems / 2];
     unsigned repeat_count = 0;
+    static_assert(!SEG || (CL == 1 && std::is_same<E, SegSum>::value), "document reset: single-CTA narrow scan");
+    // SEG: the chunk's document starts.
+    const int32_t* seg_c = nullptr;
+    if constexpr (SEG) {
+        seg_c = recs.seg + static_cast<int64_t>(c) * C;
+    }
+    // Entries a (earlier) and b (later) of one slot belong to different documents (tokens' seg values differ).
+    auto doc_break = [&](uint32_t a, uint32_t b) -> bool {
+        if constexpr (SEG) {
+            return __ldg(seg_c + token_of(a)) != __ldg(seg_c + token_of(b));
+        } else {
+            return false;
+        }
+    };
 
     E carry = EL::zero();
     for (int tile = tiles - 1; tile >= 0; --tile) {
@@ -849,7 +878,7 @@ __global__ void __launch_bounds__(kScanThreads, kDetScanMinBlocks) p1_scan_kerne
         for (int k = 0; k < kScanItems; ++k) {
             const KeyT kp = k ? key[k - 1] : prev_key;
             const uint32_t pp = k ? p[k - 1] : prev_pay;
-            const bool head = r0 + k == 0 || ((p[k] | pp) & kInvalid) || key[k] != kp;
+            const bool head = r0 + k == 0 || ((p[k] | pp) & kInvalid) || key[k] != kp || (SEG && doc_break(pp, p[k]));
             p[k] |= head ? kHead : 0u;
             const bool rep = repeats_k(pp, p[k]);
             repeat_count += rep;
@@ -862,7 +891,7 @@ __global__ void __launch_bounds__(kScanThreads, kDetScanMinBlocks) p1_scan_kerne
         for (int k = 0; k < kScanItems; ++k) {
             const bool next_head = k + 1 < kScanItems
                 ? is_head(p[k + 1])
-                : ((next_pay | p[k]) & kInvalid) || next_key != key[k];
+                : ((next_pay | p[k]) & kInvalid) || next_key != key[k] || (SEG && doc_break(p[k], next_pay));
             ends |= (next_head ? 1u : 0u) << k;
         }
         // The scan element of entry k (built where needed: fewer live registers).
@@ -3000,6 +3029,7 @@ struct Args {
     int64_t det_fields;   // optional outputs to compute (kDet* bits)
     bool modern;          // the routing predicate's modern backend (_device.backend()): hot/cold and cluster scans
     int sms;              // the device's SM count (_device.num_sms()): the cluster scan's chunk cutoff
+    at::Tensor seg;       // document reset: [N, C] int32 document starts, or empty (the canonical kernels)
 };
 
 // det_fields bits (mirrored as DET_* in the Python module).
@@ -3203,6 +3233,25 @@ auto scan_fs_kernel(uint32_t fs) -> decltype(&p1_scan_kernel<KeyT, ValT, true, S
     return nullptr;
 }
 
+// Document-reset (SEG) instantiations: 16-bit keys, single-CTA narrow scan; FS = 0 (generic, ALL or not) or a bf16
+// field-set mask (as scan_fs_kernel). The same parameter list as every scan instantiation.
+template <typename KeyT, typename ValT>
+auto scan_seg_kernel(bool all, uint32_t fs) -> decltype(&p1_scan_kernel<KeyT, ValT, true, SegSum, 1, 0u>) {
+    if constexpr (std::is_same<KeyT, uint16_t>::value) {
+        if constexpr (kScanFsTypes<KeyT, ValT>) {
+            if (fs == 296u) return p1_scan_kernel<KeyT, ValT, true, SegSum, 1, 296u, true>;
+            if (fs == 952u) return p1_scan_kernel<KeyT, ValT, true, SegSum, 1, 952u, true>;
+            if (fs == 2872u) return p1_scan_kernel<KeyT, ValT, true, SegSum, 1, 2872u, true>;
+        }
+        if (fs == 0u) {
+            return all ? p1_scan_kernel<KeyT, ValT, true, SegSum, 1, 0u, true>
+                       : p1_scan_kernel<KeyT, ValT, false, SegSum, 1, 0u, true>;
+        }
+    }
+    TORCH_CHECK(false, "p1_forward: internal error: no document-reset scan instantiation for ", fs);
+    return nullptr;
+}
+
 // The `cl`-CTA cluster form of `kernel` can run here: the device advertises cluster launches and the occupancy
 // calculator gives the launch (clusters of `cl` CTAs of `threads` threads, `smem` dynamic bytes) at least one resident
 // cluster. Cached per (device, kernel, smem).
@@ -3253,6 +3302,19 @@ std::vector<at::Tensor> run_forward(const Args& a) {
     const PairsConfig pc = pairs_config(C, W, R, limit);
     TORCH_CHECK(pc.need <= limit, "p1_forward: C=", C, ", W=", W, ", R=", R, " needs ", pc.need,
                 " bytes of shared memory per block for the pair sums; this GPU grants ", limit);
+    // Document reset: (slot, seg) groups (SEG scan instantiations). Checked before any launch.
+    const bool use_seg = a.seg.defined() && a.seg.numel() > 0;
+    if (use_seg) {
+        constexpr bool key16 = std::is_same<KeyT, uint16_t>::value;
+        TORCH_CHECK(key16 && C * W < (1 << 15) && C * R < (1 << 15),
+                    "p1_forward: document reset (DR) needs 16-bit slot keys (at most 65536 slots per stream) and "
+                    "C * W, C * R below 2^15");
+        TORCH_CHECK(a.seg.scalar_type() == at::kInt && a.seg.is_cuda() && a.seg.is_contiguous() &&
+                    a.seg.device() == a.k_idx.device() &&
+                    ((a.seg.dim() == 2 && a.seg.size(0) == N && a.seg.size(1) == C) ||
+                     (a.seg.dim() == 1 && a.seg.size(0) == N * C)),
+                    "p1_forward: DR seg must be a contiguous int32 [N, C] tensor on the inputs' device");
+    }
 
     // Rows longer than one tile are merged between two buffers.
     const int tiles = (n + kKeysTile - 1) / kKeysTile;
@@ -3436,13 +3498,16 @@ std::vector<at::Tensor> run_forward(const Args& a) {
     } else if (w2.smem > 0) {
         recs.w2_claim = reinterpret_cast<uint32_t*>(w2_flags.data_ptr<int32_t>()) + w2_items;
     }
+    if (use_seg) {
+        recs.seg = a.seg.data_ptr<int32_t>();
+    }
     // Thread carry: per-thread reverse prefixes of the tiles that leave registers (16 B per thread and tile).
     const int scan_tiles = (n + kScanTile - 1) / kScanTile;
     // Short rows of exactly kScanCl tiles run the scan as clusters of kScanCl CTAs per chunk when the chunks fit one
     // wave, on the modern backend, where the device advertises cluster launches and the occupancy calculator gives the
     // launch at least one resident cluster (shapes and architecture only; CL = 1 otherwise, same bits).
     const int sms = a.sms;
-    const bool scan_cl_shape = narrow && scan_tiles == kScanCl && modern && N <= scan_cl_max_chunks(sms);
+    const bool scan_cl_shape = narrow && scan_tiles == kScanCl && modern && N <= scan_cl_max_chunks(sms) && !use_seg;
     // The dispatch layer's masks (no-grad 296, saving 952 / 2872) run instantiations with that compile-time field set
     // when every field outside the mask has no destination in this call (else: the generic kernel).
     uint32_t fs = 0;
@@ -3491,7 +3556,10 @@ std::vector<at::Tensor> run_forward(const Args& a) {
             g_width == 1 ? 0 : 1, recs, static_cast<uint4*>(nullptr)));
     } else {
         auto scan1 = scan;
-        if (fs != 0u) {
+        if (use_seg) {
+            scan1 = scan_seg_kernel<KeyT, ValT>(all, fs);
+            C10_CUDA_CHECK(cudaFuncSetAttribute(scan1, cudaFuncAttributeMaxDynamicSharedMemorySize, stage_smem));
+        } else if (fs != 0u) {
             scan1 = scan_fs_kernel<KeyT, ValT, 1>(fs);
             C10_CUDA_CHECK(cudaFuncSetAttribute(scan1, cudaFuncAttributeMaxDynamicSharedMemorySize, stage_smem));
         }
@@ -3586,11 +3654,11 @@ std::vector<int64_t> p1_pairs_config(int64_t C, int64_t W, int64_t R, int64_t sm
             static_cast<int64_t>(p.need)};
 }
 
-std::vector<at::Tensor> p1_forward(
+static std::vector<at::Tensor> p1_forward_impl(
     at::Tensor k_idx, at::Tensor q_idx, at::Tensor k_val, at::Tensor q_val, at::Tensor g,
     at::Tensor repeats, int64_t num_parallel, int64_t stream_offset, int64_t key_bits,
     int64_t valid_last, bool read_groups, int64_t smem_limit,
-    at::Tensor beta, int64_t rec_L, int64_t det_fields, bool modern, int64_t sms) {
+    at::Tensor beta, int64_t rec_L, int64_t det_fields, bool modern, int64_t sms, at::Tensor seg) {
     TORCH_CHECK(k_idx.dim() == 3 && q_idx.dim() == 3 && k_val.sizes() == k_idx.sizes() &&
                 q_val.sizes() == q_idx.sizes() && g.dim() == 3,
                 "p1_forward: expected k_idx/k_val [N, C, W], q_idx/q_val [N, C, R], g [N, C, G]");
@@ -3620,7 +3688,7 @@ std::vector<at::Tensor> p1_forward(
                     stream_offset, static_cast<int>(key_bits), static_cast<int>(valid_last),
                     read_groups, smem_limit, beta,
                     static_cast<int>(std::min<int64_t>(std::max<int64_t>(rec_L, -1), int64_t{1} << 21)),
-                    det_fields, modern, static_cast<int>(sms)};
+                    det_fields, modern, static_cast<int>(sms), seg};
     TORCH_CHECK(det_fields >= 0 && det_fields <= kDetAll && (det_fields & kDetDcRec) == 0,
                 "p1_forward: det_fields has unknown bits");
     auto by_value = [&](auto idx, auto key) {
@@ -3633,6 +3701,25 @@ std::vector<at::Tensor> p1_forward(
         return key_bits <= 16 ? by_value(idx, Tag<uint16_t>{}) : by_value(idx, Tag<uint32_t>{});
     };
     return k_idx.scalar_type() == at::kInt ? by_key(Tag<int32_t>{}) : by_key(Tag<int64_t>{});
+}
+
+std::vector<at::Tensor> p1_forward(
+    at::Tensor k_idx, at::Tensor q_idx, at::Tensor k_val, at::Tensor q_val, at::Tensor g,
+    at::Tensor repeats, int64_t num_parallel, int64_t stream_offset, int64_t key_bits,
+    int64_t valid_last, bool read_groups, int64_t smem_limit,
+    at::Tensor beta, int64_t rec_L, int64_t det_fields, bool modern, int64_t sms) {
+    return p1_forward_impl(k_idx, q_idx, k_val, q_val, g, repeats, num_parallel, stream_offset, key_bits, valid_last,
+                           read_groups, smem_limit, beta, rec_L, det_fields, modern, sms, at::Tensor());
+}
+
+// Document reset: groups by (slot, seg) (the SEG scan instantiations).
+std::vector<at::Tensor> p1_forward_dr(
+    at::Tensor k_idx, at::Tensor q_idx, at::Tensor k_val, at::Tensor q_val, at::Tensor g,
+    at::Tensor repeats, int64_t num_parallel, int64_t stream_offset, int64_t key_bits,
+    int64_t valid_last, bool read_groups, int64_t smem_limit,
+    at::Tensor beta, int64_t rec_L, int64_t det_fields, bool modern, int64_t sms, at::Tensor seg) {
+    return p1_forward_impl(k_idx, q_idx, k_val, q_val, g, repeats, num_parallel, stream_offset, key_bits, valid_last,
+                           read_groups, smem_limit, beta, rec_L, det_fields, modern, sms, seg);
 }
 """
 
@@ -3736,7 +3823,7 @@ def _module():
         "sdm_phase1",
         cpp_sources=_CPP_SOURCE,
         cuda_sources=_CUDA_SOURCE,
-        functions=("p1_forward", "p1_pairs_config"),
+        functions=("p1_forward", "p1_forward_dr", "p1_pairs_config"),
         headers={_HEADER: header, **device_headers()},
         extra_cuda_cflags=("-O3",),
     )
@@ -3758,6 +3845,7 @@ def phase1_forward(
     beta: Optional[torch.Tensor] = None,
     rec_tile: int = 0,
     det_fields: Optional[int] = None,
+    seg: Optional[torch.Tensor] = None,
 ) -> Phase1:
     """Phase 1 of N = num_parallel * steps time-major chunks.
 
@@ -3777,19 +3865,39 @@ def phase1_forward(
             rec_tile: tile length L of tiles_k / tiles_q / segb_k (default 128 when requested).
             det_fields: DET_* bits of the optional outputs to compute. Default: DET_SHIPPED,
                 plus DET_KREC | DET_KSPA | DET_QREC | DET_TILES when beta is given.
+            seg: document reset (DR). None: the canonical kernels. Else int32 [N, C] (or [N * C]), staged like
+                k_idx: every token's document start position (non-decreasing in each stream; not checked). Groups
+                are then the maximal runs of equal (slot, seg) in the stable slot sort, so every output is per
+                (slot, document): no scan, pair, record or index crosses a document. A chunk whose valid tokens share
+                one seg gives the canonical bits. Needs at most 65536 slots per stream (16-bit keys) and
+                C * W, C * R < 2^15: else UnsupportedConfigurationError, before any launch.
 
         Every output is bitwise reproducible for fixed inputs, shapes and GPU type.
 """
     key_bits = max(1, (num_keys - 1).bit_length())
+    if seg is not None:
+        N, C, W = k_idx.shape
+        R = q_idx.shape[2]
+        if key_bits > 16 or C * W >= 1 << 15 or C * R >= 1 << 15:
+            from ..memory_ops import UnsupportedConfigurationError
+            raise UnsupportedConfigurationError(
+                f"document reset (DR) Phase 1 needs at most 65536 slots per stream and C * W, C * R < 2^15 "
+                f"(got {num_keys} slots, C={C}, W={W}, R={R})")
+        if seg.dtype != torch.int32 or tuple(seg.shape) not in ((N, C), (N * C,)) or seg.device != k_idx.device:
+            raise ValueError(f"phase1_forward: DR seg must be int32 [N, C] = [{N}, {C}] (or [N * C]) on the inputs' "
+                             f"device, got {seg.dtype} {tuple(seg.shape)} on {seg.device}")
+        seg = seg.contiguous().view(N, C)
     if det_fields is None:
         det_fields = DET_SHIPPED | ((DET_KREC | DET_KSPA | DET_QREC | DET_TILES) if beta is not None else 0)
     if (det_fields & DET_TILES) and rec_tile <= 0:
         rec_tile = 128
-    return Phase1(*_module().p1_forward(
-        k_idx, q_idx, k_val, q_val, g, repeats, num_parallel, stream_offset, key_bits,
-        valid_last, need_read_groups, SMEM_LIMIT_OVERRIDE or smem_cap(k_idx.device),
-        beta if beta is not None else torch.empty(0, device=k_idx.device),
-        int(rec_tile), int(det_fields), backend(k_idx.device) == "modern", num_sms(k_idx.device)))
+    args = (k_idx, q_idx, k_val, q_val, g, repeats, num_parallel, stream_offset, key_bits,
+            valid_last, need_read_groups, SMEM_LIMIT_OVERRIDE or smem_cap(k_idx.device),
+            beta if beta is not None else torch.empty(0, device=k_idx.device),
+            int(rec_tile), int(det_fields), backend(k_idx.device) == "modern", num_sms(k_idx.device))
+    if seg is not None:
+        return Phase1(*_module().p1_forward_dr(*args, seg))
+    return Phase1(*_module().p1_forward(*args))
 
 
 def pairs_config(C: int, W: int, R: int) -> dict:

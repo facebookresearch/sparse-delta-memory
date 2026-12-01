@@ -7,6 +7,7 @@ memory_ops' entry points (phase1_forward, token_gather, make_dual_matmul, make_m
 call time."""
 
 import threading
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -15,6 +16,45 @@ from .cuda import _devmemo, gather_ns_cuda
 from .cuda import phase1_cuda as ph
 
 STATS = {}
+
+
+# ---------------------------------------------------------------------------------------------------- document reset
+class DocReset(NamedTuple):
+    """The document reset of one forward_steps call: seg int32 [P * T] (or [P, T]; the rows of the call) = each token's
+    document start in its stream; init_bank [init_rows, hd] in the bank dtype (bank row r reads init row r % init_rows
+    when stale); tags int32 [bank rows], zero at the op call's start (None: allocated here; the no-grad path passes one
+    tensor, from dr_tags, to every slab of the call). tags[r] = 1 + the seg of the last document that stored row r in
+    this call, 0 if none (the row is still the initial copy: the state of each stream's first document, seg 0). saved
+    stale_k: 0 not stale, 1 stale, 2 stale with tags[slot] == 0."""
+    seg: torch.Tensor
+    init_bank: torch.Tensor
+    tags: Optional[torch.Tensor] = None
+
+
+DR_FWD_SAVED_N = 2     # the document-reset tail appended to a saving call's saved tuple: (stale_k, stale_q)
+
+DR_REFUSED_MSG = ("sparse_delta_memory: document reset is not supported on this route: {why}. It runs "
+                  "only on the no-stash token gather and the one-slice bank-direct write mover (head_dim <= 128, "
+                  "snapshot_quant none, modern GPU, eager calls); no fallback.")
+
+
+def dr_tags(memory):
+    """A zeroed tag table for one DR op call: int32 [bank rows] on the bank's device."""
+    return torch.zeros(memory.shape[0], device=memory.device, dtype=torch.int32)
+
+
+def _overlap(a, b) -> bool:
+    """The byte ranges of a and b intersect (both non-empty)."""
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    a0, b0 = a.data_ptr(), b.data_ptr()
+    a1 = a0 + (a.untyped_storage().nbytes() if not a.is_contiguous() else a.numel() * a.element_size())
+    b1 = b0 + (b.untyped_storage().nbytes() if not b.is_contiguous() else b.numel() * b.element_size())
+    return a0 < b1 and b0 < a1
+
+
+def _dr_refuse(why):
+    raise mo.UnsupportedConfigurationError(DR_REFUSED_MSG.format(why=why))
 
 def _dual_trig_wanted(fx_geom, num_parallel, head_dim, chunk_size, pdl, device_index):
     """Whether to launch the dual matmul with its early trigger (TRIG): only when the DW follows it with programmatic
@@ -261,7 +301,7 @@ def _det_dual(x, qx, v, beta, retrieved, inter, delta_v, readings, residual, num
 
 
 def forward_steps(memory, k_idx, k_val, v, beta, g, q_idx, q_val, lay, snapshot_quant, save, steps,
-                  out=None, geom_tokens=0, grad_bank_fp32=None, info=None):
+                  out=None, geom_tokens=0, grad_bank_fp32=None, info=None, dr=None):
     """The forward over the steps ``range(*steps)``: stages their chunks, runs Phase 1 and the solve on them, then the
     steps, and writes their readings into ``out`` (or a new [P * T, hd] tensor). Returns the readings and the saved
     tensors (or None). The token gather's geometry is the pinned shape-only one (memory_ops.pinned_gather_geometry),
@@ -270,7 +310,38 @@ def forward_steps(memory, k_idx, k_val, v, beta, g, q_idx, q_val, lay, snapshot_
     saving call. grad_bank_fp32: the op's setting (saving calls; None: unknown). Only the engagement counters
     (STATS) and the dispatch record are module state; the computation keeps none (thread-safe, reentrant). info (a
     dict, saving calls): receives quant_layout, the compact-snapshot layout written (2: compact rows, row chunk * C * W +
-    group ordinal, in the payload / scale slots for fp8 / int4; 0: per-entry rows)."""
+    group ordinal, in the payload / scale slots for fp8 / int4; 0: per-entry rows).
+    dr: None (the forward above) or a DocReset: every document runs from init_bank as if alone (lazy reset by row tags);
+    a saving call appends (stale_k, stale_q) to its saved tuple."""
+    if dr is not None:
+        dr = DocReset(*dr)
+        if save and snapshot_quant != "none":
+            _dr_refuse(f"snapshot_quant {snapshot_quant!r}")
+        if not memory.is_cuda or not gather_ns_cuda.pdl_ok(memory.device):
+            _dr_refuse("not a modern (sm_90 / sm_100 / sm_103) CUDA device")
+        if (lay.hd > 128 or lay.hd % 4 or memory.dtype not in (torch.bfloat16, torch.float32)
+                or (lay.hd * memory.element_size()) % 16):
+            _dr_refuse(f"head_dim {lay.hd} / bank dtype {memory.dtype} (one 16-byte-row column slice needed)")
+        dev_idx = memory.device.index
+        with torch.cuda.device(dev_idx if dev_idx is not None else torch.cuda.current_device()):
+            if torch.cuda.is_current_stream_capturing():
+                _dr_refuse("a call made during a CUDA graph capture (eager calls only)")
+        ib = dr.init_bank
+        if not (ib.device == memory.device and ib.dtype == memory.dtype and ib.dim() == 2 and ib.shape[1] == lay.hd
+                and ib.is_contiguous() and ib.data_ptr() % 16 == 0 and memory.shape[0] % ib.shape[0] == 0):
+            _dr_refuse("init_bank must be [init_rows, hd] in the bank dtype, contiguous, 16-byte aligned, dividing the "
+                       "bank rows")
+        if dr.seg.dtype != torch.int32 or dr.seg.numel() != lay.P * lay.T or dr.seg.device != memory.device:
+            _dr_refuse("seg must be int32 [P * T] on the bank's device")
+        if dr.tags is None:
+            dr = dr._replace(tags=dr_tags(memory))
+        tg = dr.tags
+        if not (tg.device == memory.device and tg.dtype == torch.int32 and tg.is_contiguous()
+                and tg.numel() == memory.shape[0]):
+            _dr_refuse("tags must be int32 [bank rows], contiguous, on the bank's device")
+        # storage separation: the kernels write the bank and the tags and read M0, seg and the tags through other paths
+        if _overlap(ib, memory) or _overlap(tg, memory) or _overlap(tg, ib) or _overlap(tg, dr.seg):
+            _dr_refuse("init_bank and tags must not share storage with the bank (nor tags with init_bank / seg)")
     fields = phase1_fields(memory, lay.C, snapshot_quant, bool(save), lay.R, grad_bank_fp32,
                            rows=backward.compact_rows(lay))
     P, T, C, W, R, hd = lay.P, lay.T, lay.C, lay.W, lay.R, lay.hd
@@ -291,11 +362,18 @@ def forward_steps(memory, k_idx, k_val, v, beta, g, q_idx, q_val, lay, snapshot_
     g = stage(g, f32).view(N, C, lay.G)
     beta = stage(beta, f32).view(NC)
     v = stage(v, dtype)
+    seg_s = None
+    p1_dr = {}
+    if dr is not None:
+        seg_s = stage(dr.seg.reshape(P * T, 1), torch.int32).reshape(NC)
+        if not seg_s.is_contiguous():
+            seg_s = seg_s.contiguous()
+        p1_dr = dict(seg=seg_s.view(N, C))   # Phase 1 groups by (slot, document)
 
     p1 = mo.phase1_forward(k_idx, q_idx, k_val, q_val, g, mo._repeat_counter(dev),
                            num_parallel=P, stream_offset=lay.stream_offset,
                            num_keys=lay.num_keys, valid_last=min(C, tokens - (Nt - 1) * C),
-                           need_read_groups=save, beta=beta.view(N, C), det_fields=fields)
+                           need_read_groups=save, beta=beta.view(N, C), det_fields=fields, **p1_dr)
     # Phase 1's write records go to this call's DW only: the saved Phase-1 tuple keeps an empty krec (the backward
     # never reads it; 16 B per write entry).
     krec = mo._nonempty(p1.krec)
@@ -359,9 +437,24 @@ def forward_steps(memory, k_idx, k_val, v, beta, g, q_idx, q_val, lay, snapshot_
     if not save:
         want_step = 4
         snapshot._dc_snapc_layout = want_step
-    dw = mo.make_mover_dw(memory, snapshot, delta_v, k_idx, p1.cpe, k_val, p1.rex, payload, scale, chunk_size=C,
-                          num_parallel=P, valid_tokens=tokens, snapshot_quant=dw_quant, sorted_k=p1.spay_k, krec=krec,
-                          tiles_k=mo._nonempty(p1.tiles_k), segb_k=mo._nonempty(p1.segb_k))
+    # Document reset: the gather's per-entry stale bits (every step's rows for a saving call, the backward reads them;
+    # one step's write bits for a no-grad call) and the DW's DR arguments.
+    stale_k = stale_q = None
+    dw_dr = {}
+    if dr is not None:
+        if save and not getattr(snapshot, "_dc_snapc_by_dw", False):
+            _dr_refuse("the compact snapshot would be written by the gather (a call made during a CUDA graph capture)")
+        stale_k = torch.empty(NC if save else SC, W, device=dev, dtype=torch.uint8)
+        stale_q = torch.empty(NC, R, device=dev, dtype=torch.uint8) if save else None
+        dw_dr = dict(dr=dict(stale=stale_k, stale_step=SC if save else 0, tags=dr.tags, seg=seg_s, init=dr.init_bank))
+    try:
+        dw = mo.make_mover_dw(memory, snapshot, delta_v, k_idx, p1.cpe, k_val, p1.rex, payload, scale, chunk_size=C,
+                              num_parallel=P, valid_tokens=tokens, snapshot_quant=dw_quant, sorted_k=p1.spay_k, krec=krec,
+                              tiles_k=mo._nonempty(p1.tiles_k), segb_k=mo._nonempty(p1.segb_k), **dw_dr)
+    except RuntimeError as exc:
+        if dr is not None and "document reset" in str(exc):
+            _dr_refuse(str(exc))
+        raise
     k_rows, k_eff = k_idx.view(NC, W), p1.k_eff.view(NC, W)
     q_rows, q_w = q_idx.view(NC, R), p1.q_w.view(NC, R)
     if (getattr(getattr(dw, "fx", None), "geom", None) or {}).get("w2"):
@@ -396,6 +489,8 @@ def forward_steps(memory, k_idx, k_val, v, beta, g, q_idx, q_val, lay, snapshot_
                            f"(save={save})")
     snapc_rows = layout == 2                      # compact rows exist (layout 4: none, no kpos)
     gather_snapc = snapc_rows and not dw_writes   # ... and the gather writes them
+    if dr is not None and not (layout == 4 or (layout == 2 and dw_writes == 2)):
+        _dr_refuse(f"compact snapshot layout {layout} (DW writes {dw_writes})")
     kpos = None
     if gather_snapc:
         kpos = p1.dc_kpos.view(NC, W)
@@ -418,8 +513,15 @@ def forward_steps(memory, k_idx, k_val, v, beta, g, q_idx, q_val, lay, snapshot_
         g4 = (geo.vec_bytes, geo.lanes, geo.groups, geo.tpc)
         if Nt > 0:
             gmod = gather_ns_cuda._module(gl2)
-            gplan = gmod.token_gather_dc_plan(memory, k_rows, k_eff, snap0, retrieved, q_rows, q_w, inter,
-                                              (Nt - 1) * SC, 0, SC, C, *g4)
+            if dr is not None:
+                # the DR instantiation: same plan / step / fused-loop entry points, the DR arguments in the plan
+                sq0 = stale_q if stale_q is not None else torch.empty(0, device=dev, dtype=torch.uint8)
+                gplan = gmod.token_gather_dc_plan_dr(memory, k_rows, k_eff, retrieved, q_rows, q_w, inter,
+                                                     (Nt - 1) * SC, 0, SC, C, *g4, dr.tags, seg_s, dr.init_bank,
+                                                     stale_k, sq0, 1 if save else 0)
+            else:
+                gplan = gmod.token_gather_dc_plan(memory, k_rows, k_eff, snap0, retrieved, q_rows, q_w, inter,
+                                                  (Nt - 1) * SC, 0, SC, C, *g4)
             gstep = gmod.token_gather_dc_step
     # The whole step loop as one C++ call (the gather plan's step, the Triton dual through its compiled function, the DW
     # plan's step: the same kernels, arguments, order and stream as the loop below) when all three exist: the no-stash
@@ -436,6 +538,8 @@ def forward_steps(memory, k_idx, k_val, v, beta, g, q_idx, q_val, lay, snapshot_
         Nt_loop = 0
     else:
         Nt_loop = Nt
+    if dr is not None and Nt_loop and gplan is None:
+        _dr_refuse("no gather plan")
     for ti in range(Nt_loop):
         if layout == 4 or dw_writes:
             # = gather_ns_cuda.token_gather_ns(memory, k_rows, k_eff, retrieved, geo, q_idx=q_rows, q_weights=q_w,
@@ -460,5 +564,8 @@ def forward_steps(memory, k_idx, k_val, v, beta, g, q_idx, q_val, lay, snapshot_
         info["quant_layout"] = layout
     kept = (payload, scale) if dw_quant != "none" else (snapshot, None)
     # dc_kpos is forward-only (the gather's map)
-    return readings, (memory, k_idx, q_idx, k_val, q_val, g, beta, x, qx, delta_v, residual,
-                      *kept, *p1._replace(k_eff=None, q_w=None, dc_kpos=None))
+    saved = (memory, k_idx, q_idx, k_val, q_val, g, beta, x, qx, delta_v, residual,
+             *kept, *p1._replace(k_eff=None, q_w=None, dc_kpos=None))
+    if dr is not None:
+        saved = saved + (stale_k, stale_q)       # the document-reset tail (DR_FWD_SAVED_N), at the end
+    return readings, saved

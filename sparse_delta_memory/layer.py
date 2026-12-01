@@ -27,7 +27,7 @@ from .cache import SDMLayerState, l2_normalize
 from .cuda_graph import CudaGraphRunner, cuda_graphs_suspended
 from .decode import _decode_launch, sdm_decode_step
 from .memory_ops import (DEFAULT_CHUNK, MAX_CHUNK, MAX_WIDTH, MIN_CHUNK, expand_memory_batch, head_merge,
-                         head_split, needs_backward, sdm_write_read)
+                         _doc_starts, head_split, needs_backward, refuse_dr, refuse_dr_config, sdm_write_read)
 from .memory_stats import SDMStatsMixin
 from .phase2_kernels import SNAPSHOT_QUANT_MODES
 from .product_key_topk import check_product_key_factors, product_key_topk
@@ -351,6 +351,9 @@ class SparseDeltaMemory(SDMStatsMixin, nn.Module):
         g: torch.Tensor,
         q_idx: torch.Tensor,
         q_val: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        init_memory: torch.Tensor | None = None,
+        _docs=None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Gated write + read of all streams; returns (readings [BH, T, head_dim], memory).
 
@@ -360,10 +363,26 @@ class SparseDeltaMemory(SDMStatsMixin, nn.Module):
         requiring grad, in train and eval mode alike) saves the backward state, so run
         inference under ``torch.no_grad()`` or ``torch.inference_mode()``. Any other call
         saves nothing, and a single token then takes the fused decode step.
+
+        cu_seqlens / init_memory: document reset (sdm_write_read's, over the BH streams; _docs: forward's own map);
+        always the chunked op.
         """
         B, T, _ = k_idx.shape
         dim = v.shape[2]
-        if T == 1 and not needs_backward(memory, k_val, v, beta, g, q_val):
+        if init_memory is not None and cu_seqlens is None and _docs is None:
+            raise ValueError("gated_write_read: init_memory is only used with cu_seqlens")
+        if cu_seqlens is not None or _docs is not None:
+            readings = sdm_write_read(
+                memory, k_idx, k_val, v, beta, g, q_idx, q_val,
+                chunk_size=self.chunk_size,
+                num_memory_slots=self.slots_per_head,
+                num_parallel=B,
+                snapshot_quant=self.args.snapshot_quant,
+                key_weighted_decay=self.args.key_weighted_decay,
+                grad_bank_fp32=self.args.grad_bank_fp32,
+                cu_seqlens=cu_seqlens, init_memory=init_memory, _docs=_docs,
+            )
+        elif T == 1 and not needs_backward(memory, k_val, v, beta, g, q_val):
             key = (B, memory.shape, memory.stride(), memory.dtype, memory.device, v.device)
             if key == self._decode_key:   # the bank sdm_decode_step checked last: no check per token
                 readings = _decode_launch(memory, k_idx, k_val, v, beta, g, q_idx, q_val)
@@ -421,6 +440,7 @@ class SparseDeltaMemory(SDMStatsMixin, nn.Module):
         freqs_cis: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
         cache: SDMLayerState | None = None,
+        cu_seqlens: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, SDMLayerState | None]:
         """Forward pass with gated memory updates.
 
@@ -429,6 +449,12 @@ class SparseDeltaMemory(SDMStatsMixin, nn.Module):
             freqs_cis: Positional encoding tensor, used to extract seq_len when x is 2D
             mask: Not used, for compatibility
             cache: Optional memory state
+            cu_seqlens: Optional document reset: FlashAttention / FLA variable-length offsets over the B * T flattened
+                tokens of x, int32 or int64 [0, l1, l1 + l2, ..., B * T], strictly increasing, every row boundary
+                k * T among them (no document crosses a row; with B == 1, FLA's convention minus zero-length
+                sequences, which are refused). Every document then runs
+                from the initial memory (the learned bank, or zeros) exactly as if it were alone; no cache is
+                returned. Not with a cache or the cuda_graph option.
 
         Returns:
             output: Output [B, T, D] or [B*T, D] (matches input)
@@ -467,6 +493,19 @@ class SparseDeltaMemory(SDMStatsMixin, nn.Module):
         sph = self.slots_per_head
         hd = self.head_dim
         BH = B * H
+        docs = None
+        if cu_seqlens is not None:   # document reset: every refusal before any work
+            if cache is not None:
+                refuse_dr("a call that starts from a cache")
+            if self.graph_runner is not None:
+                refuse_dr("the cuda_graph option")
+            if any(bn is not None and (bn.training or bn.running_mean is None) for bn in (self.key_bn, self.query_bn)):
+                refuse_dr("query_batchnorm with batch statistics (they mix documents)")
+            bank_dtype = self.memory.dtype if self.memory is not None else x.dtype
+            refuse_dr_config(bank_dtype, hd, self.args.num_writes, self.args.num_reads, self.chunk_size,
+                             "none" if self.args.snapshot_quant == "bf16" and bank_dtype == torch.bfloat16
+                             else self.args.snapshot_quant, self.args.grad_bank_fp32, x.device, sph)
+            docs = _doc_starts(cu_seqlens, B, T, x.device, repeat=H)   # stream b * H + h <- row b
 
         # Statistics read tensor values on the host, so they are collected only in eval
         # mode and never during CUDA-graph capture.
@@ -518,6 +557,14 @@ class SparseDeltaMemory(SDMStatsMixin, nn.Module):
 
         param = None if self.memory is None else self.memory.reshape(self.memory.shape[0], -1)
         graphed = new_cache = None
+        dr_kw = {}
+        if docs is not None:
+            # every document starts from the learned bank (its gradient flows through expand_memory_batch) or zeros
+            init_memory = param.detach() if param is not None else torch.zeros(H * sph, hd, device=x.device,
+                                                                                dtype=x.dtype)
+            if not init_memory.is_contiguous() or init_memory.data_ptr() % 16:
+                init_memory = init_memory.clone(memory_format=torch.contiguous_format)
+            dr_kw = dict(_docs=docs, init_memory=init_memory)
         if self.graph_runner is not None:
             graphed = self._graphed_write_read(x, param, cache, inputs)
         if graphed is not None:
@@ -537,7 +584,7 @@ class SparseDeltaMemory(SDMStatsMixin, nn.Module):
                 memory = torch.zeros(BH * sph, hd, device=x.device, dtype=x.dtype)
             if stats_on:
                 self._record_memory_norms_pre(memory)
-            readings, memory = self.gated_write_read(memory, *inputs)
+            readings, memory = self.gated_write_read(memory, *inputs, **dr_kw)
         # A float32 cache bank yields float32 readings; the rest runs in the compute dtype.
         readings = readings.to(v.dtype)
 
@@ -563,7 +610,7 @@ class SparseDeltaMemory(SDMStatsMixin, nn.Module):
         if cache is not None:
             cache.update_(memory, seq_len=T)
             new_cache = cache
-        elif graphed is None:
+        elif graphed is None and docs is None:   # (with cu_seqlens the bank holds no single document's state)
             new_cache = SDMLayerState(memory=memory, seq_len=T)
 
         return output, new_cache

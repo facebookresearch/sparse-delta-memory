@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.1
+
+### Added
+- Document reset: `SparseDeltaMemory.forward(..., cu_seqlens=)` and `sdm_write_read(...,
+  cu_seqlens=, init_memory=)` run every packed document from the initial memory, as if it were
+  alone (exact up to rounding, deterministic, one op call per batch). `cu_seqlens` follows the
+  FlashAttention / FLA variable-length convention over the flattened tokens, with every row
+  boundary among the offsets. `cu_seqlens=None` is unchanged. Served configurations: README,
+  Packed documents.
+
+### Changed
+- `sparse_delta_memory/cuda/_devmemo.py` carries the Meta copyright header.
+- Native int4 snapshots for 4-mod-8 column slices and opt-in per-layer activation checkpointing,
+  planned for 2.0.1 in the 2.0.0 notes, are deferred to a later release.
+
 ## 2.0.0
 
 New Sparse Delta Memory kernels: one chunked write/read op for all supported shapes (replacing

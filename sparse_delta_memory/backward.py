@@ -171,10 +171,12 @@ NO_NATIVE_BACKWARD_MSG = ("SDM backward: internal error: this call has no native
                           "(memory_ops.refuse_non_native); please report it with the call's shapes, dtypes and GPU")
 
 
-def sdm_backward(ctx, saved, grad_readings):
+def sdm_backward(ctx, saved, grad_readings, dr=None):
     """SDMWriteRead's backward: the CUDA kernels (``_supported`` admits every call memory_ops.refuse_non_native lets
     through; 2.0.0 removed the reference backward): a call it declines raises NO_NATIVE_BACKWARD_MSG, an internal
-    error, never a slow path."""
+    error, never a slow path. dr: a document-reset call's saved state (memory_ops.DocResetSaved), or None."""
+    if dr is not None:
+        return sdm_backward_dr(ctx, saved, grad_readings, dr)
     memory = saved[0]
     if ctx.snapshot_quant == "bf16" and (not _supported(ctx, memory, ctx.lay.C, saved) or ctx.quant_layout != 2):
         raise RuntimeError("SDM backward: bf16 compact snapshot rows that the CUDA backward cannot read (no fallback)")
@@ -363,5 +365,180 @@ def sdm_backward(ctx, saved, grad_readings):
         # The restored bank into the caller's (offset) tensor through a raw copy: like the reference backward's raw
         # restore, it does not bump the saved tensor's autograd version (a retained graph can run backward again).
         dc._module().dc_copy_raw(bank_user, memory)
+    return (grad_memory, None, grad_k_val, grad_v, grad_beta, grad_g, None, grad_q_val,
+            None, None, None, None, None)
+
+
+# ---- document reset: the backward of sdm_write_read(..., cu_seqlens=, init_memory=) ---------------------------------
+DR_REFUSED_MSG = ("SDM document reset backward: {what}. It runs only on its native route (sm_90 / sm_100 / sm_103, "
+                  "bf16 or float32 bank with grad of the bank's dtype, head_dim <= 128 in one 16-byte slice (a "
+                  "multiple of 8 for bf16, of 4 for float32), snapshot_quant none with compact rows, chunk * width "
+                  "<= 8192); no fallback")
+
+
+def dr_backward_admits(memory, C, W, R, snapshot_quant="none", grad_bank_fp32=False) -> bool:
+    """The document-reset backward's route for this call (shapes, dtypes, device only; memory_ops checks it before the
+    forward)."""
+    from .cuda import dr_bwd_cuda as drb, gx_gds_cuda as gxg
+    if not (memory.is_cuda and memory.dim() == 2 and memory.dtype in (torch.bfloat16, torch.float32)):
+        return False
+    if snapshot_quant not in ("none", "bf16") or (snapshot_quant == "bf16" and memory.dtype == torch.float32):
+        return False
+    if grad_bank_fp32 and memory.dtype == torch.bfloat16:
+        return False
+    hd = memory.shape[-1]
+    if not drb.device_ok(memory.device) or hd > 128 or hd % (8 if memory.dtype == torch.bfloat16 else 4):
+        return False
+    if not (1 <= C <= 256 and 1 <= W <= 256 and 1 <= R <= 256 and C * W <= drb.MAX_N and C * R <= drb.MAX_N):
+        return False
+    if memory.dtype == torch.bfloat16 and memory.numel() >= 2 ** 32:
+        return False
+    if drb.pa_plan(memory, C) is None or not gxg.admits(memory, memory.dtype, C, R):
+        return False
+    return supported(memory, "none", C=C, grad_f32_possible=False, rows=0)
+
+
+def _dr_refuse(what):
+    from .memory_ops import UnsupportedConfigurationError
+    raise UnsupportedConfigurationError(DR_REFUSED_MSG.format(what=what))
+
+
+def sdm_backward_dr(ctx, saved, grad_readings, dr):
+    """The document-reset backward (cuda/dr_bwd_cuda.py documents the math): the canonical step loop (GWR, d_u update,
+    Phase A, GDS) with the reset's Phase A / GDS, a harvest buffer for the initial-memory gradient (added into
+    grad_memory at the end; the expanded bank's B-sum then reaches it), last_w == 0 write entries cut from grad_memory
+    (write_w, d_k_pd)."""
+    from .cuda import dr_bwd_cuda as drb, gx_pa2_cuda as gxpa2
+    lay = ctx.lay
+    P, T, C, Nt, W, R, hd = lay.P, lay.T, lay.C, lay.Nt, lay.W, lay.R, lay.hd
+    N, SC = Nt * P, P * C
+    NC = N * C
+    (memory, k_idx, q_idx, k_val, q_val, g, beta, x, qx, delta_v, residual,
+     snapshot, scale, *p1) = saved
+    p1 = mo.Phase1(*p1)
+    dtype, dev, f32 = memory.dtype, memory.device, torch.float32
+    init_bank = dr.init_bank
+    stale_k, stale_q = dr.stale_k, dr.stale_q
+    if ctx.snapshot_quant != "none" or ctx.quant_layout != 2 or snapshot is None or snapshot.dtype != dtype:
+        _dr_refuse(f"snapshot_quant {ctx.snapshot_quant} / compact layout {ctx.quant_layout}")
+    if bool(getattr(ctx, "grad_bank_fp32", False)) and dtype == torch.bfloat16:
+        _dr_refuse("grad_bank_fp32 on a bfloat16 bank")
+    if not dr_backward_admits(memory, C, W, R):
+        _dr_refuse(f"bank {dtype} {tuple(memory.shape)}, C {C}, W {W}, R {R} on {dev}")
+    if (init_bank is None or init_bank.dtype != dtype or init_bank.dim() != 2 or init_bank.shape[-1] != hd
+            or not init_bank.is_contiguous() or init_bank.data_ptr() % 16 or init_bank.device != dev):
+        _dr_refuse("init_bank must be a contiguous, 16-byte aligned [rows, head_dim] tensor of the bank's dtype and "
+                   "device")
+    if stale_k is None or stale_q is None or stale_k.numel() != NC * W or stale_q.numel() != NC * R:
+        _dr_refuse("missing / mis-sized stale bits from the DR forward")
+    if not memory.is_contiguous() or memory.data_ptr() % 16:
+        _dr_refuse("the saved bank must be contiguous and 16-byte aligned")
+    rq = movers.read_records(p1)
+    if rq is None or p1.spay_q is None or p1.spay_q.numel() != NC * R:
+        _dr_refuse("Phase 1's read records are missing")
+
+    gr = mo.stage_time_major(grad_readings, P, T, C, f32)
+    if not gr.is_contiguous() or gr.data_ptr() % 16:
+        gr = gr.contiguous() if not gr.is_contiguous() else gr.clone()
+    grad_memory = torch.zeros(memory.shape, device=dev, dtype=dtype)
+    harvest = torch.zeros(memory.shape, device=dev, dtype=dtype)
+    d_u = torch.bmm(qx.transpose(1, 2), gr.view(N, C, hd))
+    write_w = p1.rex.exp().mul_(k_val).view(NC, W)
+    d_delta_v = torch.empty(NC, hd, device=dev, dtype=f32)
+    grad_g_decay = torch.empty(N, C, W, device=dev, dtype=f32)
+    d_k_pd = torch.empty_like(grad_g_decay)
+    d_k_eff = torch.empty_like(grad_g_decay)
+    d_q_w = torch.empty(N, C, R, device=dev, dtype=f32)
+
+    geo = mo.pinned_gather_geometry(hd, grad_memory.dtype, W, SC)
+    gslices = geo.slices
+    empty = torch.empty(0, device=dev, dtype=f32)
+    empty_i = torch.empty(0, device=dev, dtype=torch.int32)
+    part_pd = (torch.empty(gslices, NC * W, device=dev, dtype=f32) if gslices > 1 else empty)
+    pd_out = part_pd if gslices > 1 else d_k_pd
+
+    n = p1.spay_k.shape[-1]
+    kpay = p1.spay_k.reshape(-1, n)
+    nw, depth = drb.pa_plan(memory, C)
+    L = gxpa2.tile_len(C, W, hd, P, dc.tile_len(C, W, hd, P), device=dev)
+    rec, ptiles, nost = drb.records_pa(kpay, k_idx, k_val, p1.log_k, beta, p1.cpe, stale_k, write_w, L)
+    bpre = p1.dc_bpre.reshape(N, -1)
+    gdwc = torch.empty(0, device=dev, dtype=grad_memory.dtype)
+    gds = drb.make_gds(memory, grad_memory, harvest, init_bank, gr, p1.spay_q, rq, d_q_w, q_idx, stale_q,
+                       chunk_size=C, num_parallel=P, steps=Nt)
+    k_rows = k_idx.view(NC, W)
+    x_t = x.transpose(1, 2)
+    gemm_step = None
+    if P >= 2 and C >= 2 and _fp32_matmul_ieee():
+        from .cuda import gx_gemm_cuda as gxgemm
+        if gxgemm.supported(d_u, x, d_delta_v, C) and gxgemm.matches_cublas(d_u, x, d_delta_v, P):
+            gemm_step = gxgemm.make_step(d_u, x, d_delta_v, P)
+    gemm_pdl = gemm_step is not None and bool(gemm_step.pdl_capable)
+    pa = drb.PhaseA(grad_memory, memory, snapshot, d_u.view(NC, hd), beta, kpay, rec, d_k_eff, grad_g_decay, P=P, C=C,
+                    W=W, L=L, nw=nw, depth=depth, bpre=bpre, m0=init_bank, harv=harvest, tiles=ptiles, pdl=gemm_pdl)
+    gds_pdl = bool(gds.pdl_capable)
+    from .cuda import mover_fx_cuda as _fxm_b
+    gwr_pdl = _fxm_b.gwr_pdl_ok(grad_memory.device)
+    cpp = False
+    if Nt >= 1:
+        gd = gds.plan(Nt, pdl=gds_pdl)
+        gplan = gemm_step.plan(Nt, pdl=gemm_pdl) if gemm_step is not None else None
+        if gd is not None and (gemm_step is None or gplan is not None):
+            from .cuda import bwd_steps_cuda
+            gw = dc.gwr_plan(grad_memory, k_rows, write_w, d_delta_v, delta_v, pd_out, row_step=SC, out_row_step=SC,
+                             tokens=SC, chunk=C, valid_tokens=T, ti_max=Nt - 1, vec_bytes=geo.vec_bytes,
+                             lanes=geo.lanes, groups=geo.groups, tpc=geo.tpc, kpos=empty_i, gdwc=gdwc)
+            if gemm_step is not None:
+                gm, guse, views = (gplan[0], gplan[1]), gplan[2], None
+            else:
+                gm, guse = None, 0
+                views = (d_u.view(Nt, P, C, hd), x_t.unflatten(0, (Nt, P)), d_delta_v.view(Nt, P, C, hd))
+            bwd_steps_cuda.run(gw, gm, pa.plan(Nt - 1), gd[:2], steps=Nt, gwr_pdl=1 if gwr_pdl else 0, gemm_use=guse,
+                               gds_use=gd[2], device=dev, blas_views=views)
+            if gemm_step is not None:
+                gemm_step.count(Nt, guse)
+            cpp = True
+    LAST_LOOP["name"] = "dr_cpp_step_loop" if cpp else "dr_python_step_loop"
+    if not cpp:
+        mod = dc._module()
+        steps = zip(d_u.view(Nt, P, C, hd).unbind(0), x_t.unflatten(0, (Nt, P)).unbind(0),
+                    d_delta_v.view(Nt, P, C, hd).unbind(0))
+        for ti, (d_u_ti, x_t_ti, d_dv_ti) in reversed(list(enumerate(steps))):
+            valid = min(C, T - ti * C)
+            mod.dc_gwr(grad_memory, k_rows, write_w, d_delta_v, delta_v, pd_out, ti * SC, ti * SC, SC, C, valid,
+                       geo.vec_bytes, geo.lanes, geo.groups, geo.tpc, empty_i, gdwc,
+                       1 if (ti < Nt - 1 and gwr_pdl) else 0)
+            if gemm_step is not None:
+                gemm_step(ti, pdl=gemm_pdl)
+            else:
+                torch.baddbmm(d_u_ti, x_t_ti, d_dv_ti, out=d_u_ti)
+            pa(ti)
+            gds(ti, pdl=gds_pdl)
+    gds.done()
+    if gslices > 1:   # the GWR's slice planes of d_k_pd, summed in slice order (Phase A has one slice: no planes)
+        dc._module().dc_pa_reduce(empty, empty, part_pd, beta, p1.cpe, d_k_eff, grad_g_decay, d_k_pd, P, C, W, T)
+    d_k_pd.view(-1).masked_fill_(nost.view(torch.bool), 0.0)   # last_w == 0 entries: never stored
+    # The initial-memory gradient: added into grad_memory (G := H == 0 ? G : G + H); expand_memory_batch sums it over B.
+    drb.add_harvest(grad_memory, harvest)
+    del harvest
+
+    d_delta_v = d_delta_v.view(N, C, hd)
+    torch.baddbmm(d_delta_v, p1.qk.transpose(1, 2), gr.view(N, C, hd), out=d_delta_v)
+    grad_v = torch.empty(N, C, hd, device=dev, dtype=dtype)
+    grad_beta = torch.empty(NC, device=dev, dtype=f32)
+    u, grad_beta_u = mo._pre_bmm(residual.view(N, C, hd), beta, d_u, grad_v)
+    d_x = torch.bmm(d_delta_v, u.transpose(1, 2))
+    d_m = torch.baddbmm(d_x, torch.bmm(x_t, d_x), x_t, beta=0.0, alpha=-1.0, out=d_x)
+    d_a = mo._post_bmm(d_m, p1.a, beta, grad_beta_u, grad_beta)
+    d_qk = torch.bmm(gr.view(N, C, hd), delta_v.view(N, C, hd).transpose(1, 2))
+    grad_k_val, grad_q_val, grad_g = _p1bwd.phase1_backward_det(
+        p1.payload, p1.log_k, p1.log_q, p1.rex, k_val, q_val, g, d_a, d_qk, d_k_eff,
+        d_k_pd, d_q_w)
+    grad_g += grad_g_decay
+    if lay.G == 1:
+        grad_g = grad_g.sum(-1)
+    grads = [mo.unstage_time_major(t, P, T, C, dt).view(shape) for t, (shape, dt) in
+             zip((grad_k_val, grad_v, grad_beta, grad_g, grad_q_val), ctx.inputs)]
+    grad_k_val, grad_v, grad_beta, grad_g, grad_q_val = grads
     return (grad_memory, None, grad_k_val, grad_v, grad_beta, grad_g, None, grad_q_val,
             None, None, None, None, None)

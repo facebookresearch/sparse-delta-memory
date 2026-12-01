@@ -400,7 +400,8 @@ QUANT_TAIL_MSG = (
 QUANT_S4_MSG = (
     "sparse_delta_memory: snapshot_quant={quant!r} on a {dtype} bank with head_dim {hd} is not supported for calls "
     "that may need a backward (column slices {sw} columns wide, not a multiple of 8); native support is planned for "
-    "2.0.1. Supported for such calls: snapshot_quant='fp8' or 'none' with this head_dim, or int4 with a head_dim that "
+    "a later release. Supported for such calls: snapshot_quant='fp8' or 'none' with this head_dim, or int4 with a "
+    "head_dim that "
     "splits into ceil(head_dim / 128) equal column slices whose width is a multiple of 8, e.g. 64, 128, 480, 960, 1024, "
     "2048; calls without a backward (torch.no_grad(), inference) are not limited.")
 
@@ -683,6 +684,177 @@ def _sdm_forward(memory, k_idx, k_val, v, beta, g, q_idx, q_val, lay: _Layout,
     return readings, None
 
 
+# ============================================================
+# Document reset: sdm_write_read(..., cu_seqlens=, init_memory=)
+# ============================================================
+# Every document of a stream runs from the initial memory (stream row r <- init_memory[r % rows]) exactly as if it
+# were alone in its stream. The kernels take, per token, the start position of its document within its stream
+# (``seg``, int32 [P * T]), built on the device from cu_seqlens (_doc_starts). The routes served: head_dim 128, 64
+# write and read slots, chunk 64, a bfloat16 or float32 bank, snapshot_quant none, grad_bank_fp32 off, streams owning
+# their slot ranges of at most 65536 slots, sm_90 / sm_100 / sm_103 GPUs; any number of streams.
+DR_HEAD_DIMS = (128,)
+DR_WIDTHS = (64,)
+DR_CHUNKS = (64,)
+DR_MAX_SLOTS = 65536          # slots per stream (Phase 1 groups by 16-bit stream-local slot keys)
+DR_MSG = ("sparse_delta_memory: document reset (sdm_write_read(cu_seqlens=..., init_memory=...)) does not support "
+          "{what}. It serves head_dim 128, num_writes = num_reads = 64, chunk_size 64, a bfloat16 or float32 bank, "
+          "snapshot_quant 'none', grad_bank_fp32 off, streams owning their slot ranges of at most 65536 slots, on "
+          "sm_90 / sm_100 / sm_103 GPUs (training, saving and no-grad calls; no cache, decode step or cuda_graph "
+          "runner).")
+
+
+def refuse_dr(what: str):
+    """Raises UnsupportedConfigurationError naming the document reset and ``what``."""
+    raise UnsupportedConfigurationError(DR_MSG.format(what=what))
+
+
+def refuse_dr_config(bank_dtype, head_dim, num_writes, num_reads, chunk_size, snapshot_quant="none",
+                     grad_bank_fp32=False, device=None, slots_per_stream=0) -> None:
+    """The document-reset refusals that depend on the configuration only (the layer checks them before any work,
+    sdm_write_read again at op entry). snapshot_quant: the mode the call runs (effective_snapshot_quant)."""
+    if bank_dtype not in (torch.bfloat16, torch.float32):
+        refuse_dr(f"a {bank_dtype} bank")
+    if head_dim not in DR_HEAD_DIMS:
+        refuse_dr(f"head_dim {head_dim}")
+    if num_writes not in DR_WIDTHS or num_reads not in DR_WIDTHS:
+        refuse_dr(f"num_writes {num_writes} / num_reads {num_reads}")
+    if chunk_size not in DR_CHUNKS:
+        refuse_dr(f"chunk_size {chunk_size}")
+    if slots_per_stream > DR_MAX_SLOTS:
+        refuse_dr(f"{slots_per_stream} slots per stream")
+    if snapshot_quant != "none" and not (snapshot_quant == "bf16" and bank_dtype == torch.bfloat16):
+        refuse_dr(f"snapshot_quant {snapshot_quant!r} on a {_DTYPE_NAMES.get(bank_dtype, bank_dtype)} bank")
+    if grad_bank_fp32 and bank_dtype == torch.bfloat16:
+        refuse_dr("grad_bank_fp32=True")
+    if device is not None:
+        if torch.device(device).type != "cuda":
+            refuse_dr(f"a {torch.device(device).type} device")
+        try:
+            backend = _device.backend(device)
+        except RuntimeError:
+            backend = None
+        if backend != "modern":
+            refuse_dr(f"this GPU ({torch.cuda.get_device_name(device)})")
+        dev_idx = torch.device(device).index
+        with torch.cuda.device(dev_idx if dev_idx is not None else torch.cuda.current_device()):
+            if torch.cuda.is_current_stream_capturing():
+                refuse_dr("a call made while a CUDA graph is being captured")
+
+
+class _DocStarts(NamedTuple):
+    """The kernels' document map, built and checked by _doc_starts: seg int32 [streams * tokens], per token the position
+    (within its stream) where its document starts."""
+    seg: torch.Tensor
+    streams: int
+    tokens: int
+
+
+def _doc_starts(cu_seqlens: torch.Tensor, rows: int, T: int, device, repeat: int = 1) -> _DocStarts:
+    """Checks cu_seqlens and returns the kernels' document map for rows * repeat streams of T tokens.
+
+    cu_seqlens: the FlashAttention / FLA variable-length offsets over the rows * T flattened tokens, int32 or int64
+    [num_docs + 1] = [0, l1, l1 + l2, ..., rows * T], strictly increasing (no empty document), with every row boundary
+    k * T among them (a document never crosses a row; with rows == 1, FLA's convention minus its empty sequences,
+    which are refused here). Each row's map
+    is repeated over `repeat` consecutive streams (e.g. a layer's heads). A CPU cu_seqlens is checked on the host; a
+    device one costs one synchronization."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if not torch.is_tensor(cu_seqlens) or cu_seqlens.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"cu_seqlens must be an int32 or int64 tensor, got "
+                        f"{cu_seqlens.dtype if torch.is_tensor(cu_seqlens) else type(cu_seqlens).__name__}")
+    N = rows * T
+    if cu_seqlens.dim() != 1 or cu_seqlens.numel() < 2:
+        raise ValueError(f"cu_seqlens must be 1-D with at least 2 entries, got shape {tuple(cu_seqlens.shape)}")
+    on_host = cu_seqlens.device.type == "cpu"
+    if not on_host and cu_seqlens.device != device:
+        raise ValueError(f"cu_seqlens is on {cu_seqlens.device}, the inputs on {device}")
+    msg = (f"cu_seqlens must hold strictly increasing offsets from 0 to {N} (= {rows} rows x {T} tokens) that include "
+           f"every row boundary (a multiple of {T})")
+    if on_host:
+        cu = cu_seqlens.tolist()
+        if not (cu[0] == 0 and cu[-1] == N and all(a < b for a, b in zip(cu, cu[1:]))
+                and set(range(0, N + 1, T)) <= set(cu)):
+            raise ValueError(msg)
+    cu = cu_seqlens.to(device, non_blocking=True)
+    start = torch.zeros(N + 1, device=device, dtype=torch.bool)
+    start[cu.clamp(0, N)] = True    # (clamped: an out-of-range offset fails the check instead of the scatter)
+    if not on_host and not bool((cu[0] == 0) & (cu[-1] == N) & (cu[1:] > cu[:-1]).all() & start[::T].all()):
+        raise ValueError(msg)
+    t = torch.arange(T, device=device, dtype=torch.int32)    # (every row starts a document: a scan per row)
+    seg = torch.cummax(torch.where(start[:N].view(rows, T), t, 0), dim=1).values
+    if repeat > 1:
+        seg = seg.repeat_interleave(repeat, dim=0)
+    return _DocStarts(seg.reshape(-1).contiguous(), rows * repeat, T)
+
+
+def _dr_validate(memory, cu_seqlens, init_memory, lay: _Layout, snapshot_quant: str, grad_bank_fp32: bool,
+                 training: bool):
+    """The checks of a document-reset call; returns its seg (int32 [P * T]) from cu_seqlens or the layer's _DocStarts."""
+    if init_memory is None or cu_seqlens is None:
+        raise ValueError("sdm_write_read: cu_seqlens needs init_memory (the rows every document starts from) and "
+                         "init_memory needs cu_seqlens")
+    P, T = lay.P, lay.T
+    if not torch.is_tensor(init_memory) or init_memory.dtype != memory.dtype or init_memory.ndim != 2 \
+            or init_memory.shape[1] != memory.shape[1] or init_memory.device != memory.device:
+        raise ValueError(f"sdm_write_read: init_memory must be a [rows, {memory.shape[1]}] {memory.dtype} tensor on "
+                         f"{memory.device}")
+    if not init_memory.is_contiguous() or init_memory.data_ptr() % 16:
+        raise ValueError("sdm_write_read: init_memory must be contiguous and 16-byte aligned")
+    if P > 1 and lay.stream_offset == 0:
+        refuse_dr("several streams over one shared bank (shared_bank=True)")
+    if not memory.is_contiguous() or memory.data_ptr() % 16:
+        refuse_dr("a bank that is not contiguous and 16-byte aligned")
+    rows = init_memory.shape[0]
+    if rows < 1 or memory.shape[0] % rows or (P > 1 and rows % lay.num_keys):
+        raise ValueError(f"sdm_write_read: init_memory has {rows} rows; they must divide the {memory.shape[0]} bank "
+                         f"rows and be a multiple of the {lay.num_keys} slots per stream")
+    m0, m1 = memory.data_ptr(), memory.data_ptr() + memory.numel() * memory.element_size()
+    i0, i1 = init_memory.data_ptr(), init_memory.data_ptr() + init_memory.numel() * init_memory.element_size()
+    if i0 < m1 and m0 < i1:
+        raise ValueError("sdm_write_read: init_memory must not overlap memory (the op advances memory in place)")
+    quant = effective_snapshot_quant(memory, snapshot_quant, training)
+    refuse_dr_config(memory.dtype, lay.hd, lay.W, lay.R, lay.C, quant, grad_bank_fp32, memory.device, lay.num_keys)
+    if training and not _backward.dr_backward_admits(memory, lay.C, lay.W, lay.R, quant, bool(grad_bank_fp32)):
+        refuse_dr(f"this training call's shape (bank {tuple(memory.shape)} {_DTYPE_NAMES.get(memory.dtype)})")
+    if isinstance(cu_seqlens, _DocStarts):
+        if (cu_seqlens.streams, cu_seqlens.tokens) != (P, T) or cu_seqlens.seg.device != memory.device:
+            raise ValueError(f"sdm_write_read: a _DocStarts of {cu_seqlens.streams} x {cu_seqlens.tokens} on "
+                             f"{cu_seqlens.seg.device} for {P} streams x {T} tokens on {memory.device}")
+        return cu_seqlens.seg
+    return _doc_starts(cu_seqlens, P, T, memory.device).seg
+
+
+def _sdm_forward_dr(memory, inputs, lay, snapshot_quant, save, grad_bank_fp32, info, seg, init_memory):
+    """_sdm_forward with the document reset. A no-grad call runs all streams in one group (the reset's Phase 1 keys
+    are stream-local slots) and the steps in slabs, with one tag table for the whole call."""
+    if save:
+        _record(streams=lay.P, steps=lay.Nt, slab_steps=lay.Nt, group_streams=lay.P)
+        return _forward.forward_steps(memory, *inputs, lay, snapshot_quant, True, (0, lay.Nt),
+                                      grad_bank_fp32=grad_bank_fp32, info=info,
+                                      dr=_forward.DocReset(seg, init_memory))
+    es = memory.element_size()
+    per_step = lay.P * lay.C * ((lay.W + lay.R) * 64 + 16 * lay.C + 2 * lay.hd * es)
+    fill = -(-SLAB_CHUNKS_PER_SM * _num_sms(memory.device.index) // lay.P)
+    slab = min(lay.Nt, max(1, fill, NOGRAD_SLAB_FACTOR * SLAB_BYTES // per_step))
+    _record(streams=lay.P, steps=lay.Nt, slab_steps=slab, group_streams=lay.P)
+    readings = torch.empty(lay.P * lay.T, lay.hd, device=memory.device, dtype=memory.dtype)
+    dr = _forward.DocReset(seg, init_memory, _forward.dr_tags(memory))
+    for s0 in range(0, lay.Nt, slab):
+        _forward.forward_steps(memory, *inputs, lay, "none", False, (s0, min(lay.Nt, s0 + slab)), readings,
+                               geom_tokens=lay.P * lay.C, dr=dr)
+    return readings, None
+
+
+class DocResetSaved(NamedTuple):
+    """What SDMWriteRead.backward hands to backward.sdm_backward(..., dr=...): the forward's saved document-reset
+    tensors (stale_k uint8 [NC, W], stale_q uint8 [NC, R]) and the initial memory."""
+    stale_k: torch.Tensor
+    stale_q: torch.Tensor
+    init_bank: torch.Tensor
+
+
 BF16_ROUTE_MSG = (
     'sparse_delta_memory: snapshot_quant="bf16" on a float32 bank with head_dim {hd}, chunk_size {C} and {rows} compact '
     'snapshot rows has no CUDA route on this device ({dev}); it runs only on the CUDA kernels, with no fallback. '
@@ -724,7 +896,8 @@ class SDMWriteRead(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, memory, k_idx, k_val, v, beta, g, q_idx, q_val, chunk_size,
-                num_memory_slots, num_parallel, snapshot_quant, grad_bank_fp32=False, lay=None):
+                num_memory_slots, num_parallel, snapshot_quant, grad_bank_fp32=False, lay=None, cu_seqlens=None,
+                init_memory=None):
         # Autograd records this call (grad mode on and an input requires grad: a backward may follow) iff its node has
         # next edges; cuda_graph's stand-in ctx (no next_functions) serves calls that may need a backward.
         edges = getattr(ctx, "next_functions", None)
@@ -734,11 +907,20 @@ class SDMWriteRead(torch.autograd.Function):
         # Every call here runs the saving forward (an unrecorded one too); a recorded one also needs the CUDA backward.
         # The mode it runs: "bf16" as "none" on a bank that is not float32 and in an unrecorded call (_admit).
         snapshot_quant = _admit(memory, lay, snapshot_quant, recorded, True, grad_bank_fp32)
+        # document reset: validated and converted here, so a direct apply gets the same checks as sdm_write_read
+        seg = None if cu_seqlens is None and init_memory is None else _dr_validate(
+            memory, cu_seqlens, init_memory, lay, snapshot_quant, grad_bank_fp32, recorded)
         info = {}
         with _kernel_context():
-            readings, saved = _sdm_forward(memory, k_idx, k_val, v, beta, g, q_idx, q_val,
-                                           lay, snapshot_quant, save=True,
-                                           grad_bank_fp32=bool(grad_bank_fp32), info=info)
+            if seg is None:
+                readings, saved = _sdm_forward(memory, k_idx, k_val, v, beta, g, q_idx, q_val,
+                                               lay, snapshot_quant, save=True,
+                                               grad_bank_fp32=bool(grad_bank_fp32), info=info)
+            else:   # document reset: its tensors go at the end of the saved tuple
+                readings, saved = _sdm_forward_dr(memory, (k_idx, k_val, v, beta, g, q_idx, q_val), lay,
+                                                  snapshot_quant, True, bool(grad_bank_fp32), info, seg, init_memory)
+                saved = (*saved, init_memory)
+        ctx.dr = seg is not None
         ctx.save_for_backward(*saved)
         ctx.lay = lay
         ctx.snapshot_quant = snapshot_quant
@@ -761,9 +943,15 @@ class SDMWriteRead(torch.autograd.Function):
                                    "option.")
             ctx.backward_done = True
         saved = ctx.saved_tensors  # runs any pending activation-checkpoint recompute
+        if getattr(ctx, "dr", False):
+            # The reset-sourced gradients are added into grad_memory; expand_memory_batch's backward sums them over B.
+            n = _forward.DR_FWD_SAVED_N + 1
+            with _kernel_context():
+                grads = _backward.sdm_backward(ctx, saved[:-n], grad_readings, dr=DocResetSaved(*saved[-n:]))
+            return (*grads, None, None, None)   # (lay, cu_seqlens, init_memory)
         with _kernel_context():
             grads = _backward.sdm_backward(ctx, saved, grad_readings)
-        return (*grads, None)   # (no gradient for lay; autograd drops it for a call that did not pass lay)
+        return (*grads, None, None, None)   # (lay, cu_seqlens, init_memory; autograd drops those a call did not pass)
 
 
 
@@ -779,7 +967,8 @@ def needs_backward(*tensors: torch.Tensor) -> bool:
 def sdm_write_read(memory, k_idx, k_val, v, beta, g, q_idx, q_val, *, chunk_size: int = DEFAULT_CHUNK,
                    num_memory_slots: int = 0, num_parallel: int = 1,
                    snapshot_quant: str = "none", key_weighted_decay: bool | None = None,
-                   shared_bank: bool = False, grad_bank_fp32: bool = False):
+                   shared_bank: bool = False, grad_bank_fp32: bool = False, cu_seqlens=None, init_memory=None,
+                   _docs=None):
     """Chunked SDM write/read over P parallel streams; returns the readings [P * T, hd].
 
     Args:
@@ -811,12 +1000,23 @@ def sdm_write_read(memory, k_idx, k_val, v, beta, g, q_idx, q_val, *, chunk_size
             float32 with one cast back to the bank dtype at the end (default False; a no-op for a
             float32 bank). Forward and snapshot are unchanged; the other gradients change only
             through the bank gradient's rounding, which feeds them.
+        cu_seqlens: document reset (optional). The FlashAttention / FLA variable-length offsets over the P * T
+            flattened tokens (stream-major), int32 or int64 [0, l1, l1 + l2, ..., P * T], strictly increasing, every
+            stream boundary p * T among them; zero-length documents are refused.
+            Every document then runs from init_memory exactly as if it were alone: no reading or gradient depends
+            on another document's tokens, and the results are deterministic. memory must equal
+            expand_memory_batch(init_memory, B) (memory[r] == init_memory[r % rows]; not checked); after the call its
+            contents are unspecified (no single document's final state). None: the op above, unchanged.
+            Configurations outside DR_MSG's raise UnsupportedConfigurationError.
+        init_memory: with cu_seqlens, the rows every document starts from, [rows, hd] in the bank dtype (never
+            written). Its gradient is not returned: the reset-sourced gradients are added into memory's gradient
+            (expand_memory_batch's backward sums them over the batch).
 
     k_val, v and q_val are used in the bank dtype, beta and g in float32. A call that does
     not need a backward (``needs_backward``) saves nothing, and its working memory does
-    not grow with T. The kernels are deterministic: rows that several entries of a chunk write
-    (read) are summed by one program per column slice in a fixed order, and so are Phase 1's pair
-    sums.
+    not grow with T (with cu_seqlens, apart from an int32 document map of P * T entries). The kernels
+    are deterministic: rows that several entries of a chunk write (read) are summed by one program
+    per column slice in a fixed order, and so are Phase 1's pair sums.
     """
     if snapshot_quant not in SNAPSHOT_QUANT_MODES:
         raise ValueError(f"snapshot_quant must be one of {SNAPSHOT_QUANT_MODES}, "
@@ -830,6 +1030,20 @@ def sdm_write_read(memory, k_idx, k_val, v, beta, g, q_idx, q_val, *, chunk_size
     # Validates the call once (the training forward takes this layout), so malformed arguments get their own errors;
     # then the shared-bank opt-in, then the route (_admit, in the forward for a training call).
     lay = _layout(*args)
+    if cu_seqlens is not None and not torch.is_tensor(cu_seqlens):
+        raise TypeError(f"sdm_write_read: cu_seqlens must be an int32 or int64 tensor, got {type(cu_seqlens).__name__}")
+    if _docs is not None:   # (private: the layer's map, built by _doc_starts from its own checked cu_seqlens)
+        cu_seqlens = _docs
+    if cu_seqlens is None and init_memory is not None:
+        raise ValueError("sdm_write_read: init_memory is only used with cu_seqlens")
+    if cu_seqlens is not None:
+        if needs_backward(memory, k_val, v, beta, g, q_val):
+            return SDMWriteRead.apply(*args, effective_snapshot_quant(memory, snapshot_quant), grad_bank_fp32, lay,
+                                      cu_seqlens, init_memory)
+        seg = _dr_validate(memory, cu_seqlens, init_memory, lay, snapshot_quant, grad_bank_fp32, False)
+        _admit(memory, lay)
+        with torch.no_grad(), _kernel_context():
+            return _sdm_forward_dr(memory, args[1:8], lay, snapshot_quant, False, None, None, seg, init_memory)[0]
     if lay.P > 1 and lay.stream_offset == 0 and not shared_bank:
         raise ValueError(
             f"num_parallel={lay.P} streams over one shared bank of {memory.shape[0]} slots: "

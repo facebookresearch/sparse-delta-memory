@@ -105,6 +105,41 @@ PyTorch, and for the CUDA extensions, which compile on first use (see the note a
 section), a CUDA toolkit matching `torch.version.cuda` and a host C++ compiler. `triton`, `ninja`
 and `einops` come with the package.
 
+### Packed documents (document reset)
+
+When rows pack several documents, pass their boundaries as `cu_seqlens` so that every document
+starts from the initial memory instead of the previous document's state. `cu_seqlens` follows the
+FlashAttention / FLA variable-length offsets convention: int32 or int64 offsets `[0, l1, l1 + l2,
+..., B*T]` over the flattened `B * T` tokens of `x`. Rows run in parallel, so every row boundary (a
+multiple of T) must be one of the offsets: no document crosses a row (with `B == 1`, FLA's
+convention). Zero-length documents are refused: the offsets must be strictly increasing. The reset
+serves head_dim 128 (`dim / num_heads`), `num_writes` = `num_reads` = 64 and `chunk_size` 64:
+
+```python
+args = SparseDeltaMemoryArgs(dim=1024, num_heads=8, slots_per_head=65536,
+                             num_writes=64, num_reads=64, chunk_size=64)
+layer = SparseDeltaMemory(args, layer_id=0).cuda()
+layer.init_weights()
+layer = layer.to(torch.bfloat16)
+x = torch.randn(2, 4096, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+# row 0: documents of 1500 and 2596 tokens; row 1: one document of 4096 tokens
+cu_seqlens = torch.tensor([0, 1500, 4096, 8192], dtype=torch.int32, device="cuda")
+y, cache = layer(x, cu_seqlens=cu_seqlens)  # cache is None: no single document's final state
+```
+
+Each document then gets exactly the readings and gradients it would get alone in its row (up to
+floating-point rounding: no token sees another document), the learned initial memory receives the
+gradient of every document, and results stay deterministic. `cu_seqlens=None` runs the unchanged op,
+and a row holding one document gives the chunked op's bits. Invalid offsets raise `ValueError`; the
+check costs one device synchronization per layer call for a CUDA `cu_seqlens` (again under
+activation-checkpoint recompute) and none for a CPU one. At the op level: `sdm_write_read(...,
+cu_seqlens=, init_memory=)` with offsets over its `P * T` stream-major tokens, where `memory` must
+equal `expand_memory_batch(init_memory, B)` (not checked). The reset runs on its own kernels for
+head_dim 128, `num_writes` = `num_reads` = 64, `chunk_size` 64, at most 65,536 slots per head, a
+bfloat16 or float32 bank, effective `snapshot_quant` "none" and `grad_bank_fp32` off, on sm_90 /
+sm_100 / sm_103 GPUs; other configurations, caches (decoding) and the `cuda_graph` option raise
+`UnsupportedConfigurationError`.
+
 ### Training with this repository
 
 ```bash

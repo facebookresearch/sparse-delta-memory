@@ -49,6 +49,7 @@ _CUDA_SOURCE = r"""
 namespace {
 
 constexpr int kMaxThreads = 512;
+constexpr int kDrBatches = 4;   // DR gather: entry batches per row group held in registers (host-checked)
 
 #if defined(GATHER_NS)
 #define FX_LDB(p) __ldcg(p)   // bank rows a grid that may still be finishing (PDL) wrote: coherent path
@@ -110,6 +111,17 @@ struct Args {
 #if defined(GATHER_NS)
     const int* kpos;     // [rows, width of operand 0]: FIRST position in the chunk's sorted row, or -1
     int crow;            // rows per chunk of the compact snapshot (C * W)
+    // Document reset (DR instantiations only; null / 0 otherwise): tags[r] = 1 + the seg of the last document that
+    // wrote row r in this call, 0 if none; an entry is stale iff tags[slot] != seg[row] + 1 and not (tags[slot] == 0
+    // and seg[row] == 0); its base
+    // row is then init[slot % init_rows] (the initial bank M0) instead of bank[slot]. stale[o][srow * width_o + n] = the
+    // entry's stale bit (uint8), srow = row (stale_full) or t (per-step buffer); stale[1] may be null.
+    const int* tags;
+    const int* seg;
+    const void* init;
+    int64_t init_rows;
+    uint8_t* stale[2];
+    int stale_full;
 #endif
 };
 
@@ -140,7 +152,7 @@ __device__ __forceinline__ void store_floats(float* dst, const float (&v)[N]) {
 // slice is LPR vectors wide. Threads linearise x first, so a row group is LPR consecutive
 // lanes. Row group g accumulates entries g, g + groups, ... in order and the group partials
 // are summed in order, so the rounding depends on groups only.
-template <typename E, int VB, int LPR, bool HAS_Q>
+template <typename E, int VB, int LPR, bool HAS_Q, bool DR = false>
 __global__ void __launch_bounds__(kMaxThreads) token_gather_kernel(const Args a) {
     using V = typename Bits<VB>::type;
     constexpr int VEC = VB / sizeof(E);
@@ -174,85 +186,186 @@ __global__ void __launch_bounds__(kMaxThreads) token_gather_kernel(const Args a)
     for (int o = 0; o < NOP; ++o)
         #pragma unroll
         for (int i = 0; i < VEC; ++i) acc[o][i] = 0.0f;
+#if defined(GATHER_NS)
+    // DR: the token's document start (staged before the step loop: may be read before the PDL wait).
+    int seg_t = 0;
+    if constexpr (DR) seg_t = live ? __ldg(a.seg + row) : 0;
+    const E* const init = DR ? static_cast<const E*>(a.init) : nullptr;
+#endif
 
-    for (int jb = 0; jb < a.per_group; jb += LPR) {
-        // Lane l reads the slot and weight of entry jb + l; loads broadcast them.
 #if defined(GATHER_NS)
-        int kp_l = -1;
-        if (a.kpos != nullptr) {
-            const int n = group + groups * (jb + lane);
-            const bool ok = live && jb + lane < a.per_group && n < a.op[0].width;
-            kp_l = ok ? __ldg(a.kpos + row * a.op[0].width + n) : -1;
-        }
-#endif
-        int slot_l[NOP];
-        float w_l[NOP];
+    if constexpr (DR) {
+        // DR: the slots and weights of every batch first (Phase-1 outputs and staged indices, written before the step
+        // loop: before the PDL wait), then the wait, then all their tags at once (written by the previous step's DW,
+        // coherent path), then the batches in order with the canonical loop's accumulation order. At most kDrBatches
+        // batches per row group (host-checked). No stash / compact rows (refused with DR).
+        constexpr int NB = kDrBatches;
+        int slot_a[NB][NOP];   // after the tags: the bank row, or -(init row + 1) for a stale entry
+        float w_a[NB][NOP];
         #pragma unroll
-        for (int o = 0; o < NOP; ++o) {
-            const int n = group + groups * (jb + lane);
-            const bool ok = live && jb + lane < a.per_group && n < a.op[o].width;
-            const int64_t i = row * a.op[o].width + n;
-            slot_l[o] = ok ? load_slot(a.op[o].idx, i, a.idx64) : 0;
-            w_l[o] = ok ? load_weight(a.op[o].w, i, a.w_bf16) : 0.0f;
-        }
-#if defined(GATHER_NS)
-        if (jb == 0) FX_PDL_WAIT_LAUNCH();   // PDL: the previous grid (DW) has completed; before any bank read
-#endif
-        const int batch = min(LPR, a.per_group - jb);
-        for (int s0 = 0; s0 < batch; s0 += STEP) {
-            // Addresses first, then all loads: issuing a stash store between two loads would
-            // stall on the first load and serialise the rest.
-            const V* src[NOP][STEP];
-            bool load[NOP][STEP];
-            float w[NOP][STEP];
+        for (int b = 0; b < NB; ++b) {
             #pragma unroll
-            for (int s = 0; s < STEP; ++s) {
-                const int n = group + groups * (jb + s0 + s);
+            for (int o = 0; o < NOP; ++o) {
+                const int n = group + groups * (b * LPR + lane);
+                const bool ok = live && b * LPR + lane < a.per_group && n < a.op[o].width;
+                const int64_t i = row * a.op[o].width + n;
+                slot_a[b][o] = ok ? load_slot(a.op[o].idx, i, a.idx64) : 0;
+                w_a[b][o] = ok ? load_weight(a.op[o].w, i, a.w_bf16) : 0.0f;
+            }
+        }
+        FX_PDL_WAIT_LAUNCH();   // PDL: the previous grid (DW) has completed; before any tag or bank read
+        int tg_a[NB][NOP];
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            #pragma unroll
+            for (int o = 0; o < NOP; ++o) {
+                const int n = group + groups * (b * LPR + lane);
+                const bool ok = live && b * LPR + lane < a.per_group && n < a.op[o].width;
+                tg_a[b][o] = ok ? __ldcg(a.tags + slot_a[b][o]) : seg_t + 1;
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            #pragma unroll
+            for (int o = 0; o < NOP; ++o) {
+                const int n = group + groups * (b * LPR + lane);
+                // tags hold 1 + the writer's seg (0: never written in this call: the expanded M0 copy, which is the
+                // first document's (seg 0) state); entries not loaded read tag := seg + 1 (not stale)
+                const int tg = tg_a[b][o];
+                const bool stl = !(tg == seg_t + 1 || (tg == 0 && seg_t == 0));
+                if (stl) slot_a[b][o] = -1 - static_cast<int>(static_cast<uint32_t>(slot_a[b][o]) %
+                                                              static_cast<uint32_t>(a.init_rows));
+                // write bits: 2 = stale and never written in this call (the stored row is the M0 copy), 1 = stale
+                if (a.stale[o] != nullptr && blockIdx.y == 0 && in_range && b * LPR + lane < a.per_group &&
+                    n < a.op[o].width)
+                    a.stale[o][(a.stale_full ? row : int64_t(t)) * a.op[o].width + n] =
+                        stl ? ((o == 0 && tg == 0) ? 2 : 1) : 0;
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const int jb = b * LPR;
+            if (jb >= a.per_group) break;
+            const int batch = min(LPR, a.per_group - jb);
+            for (int s0 = 0; s0 < batch; s0 += STEP) {
+                const V* src[NOP][STEP];
+                bool load[NOP][STEP];
+                float w[NOP][STEP];
                 #pragma unroll
-                for (int o = 0; o < NOP; ++o) {
-                    const int slot = __shfl_sync(0xffffffffu, slot_l[o], s0 + s, LPR);
-                    w[o][s] = __shfl_sync(0xffffffffu, w_l[o], s0 + s, LPR);
-                    src[o][s] = reinterpret_cast<const V*>(bank + int64_t(slot) * a.hd + col);
-                    load[o][s] = live && lane_on && s0 + s < batch && n < a.op[o].width;
+                for (int s = 0; s < STEP; ++s) {
+                    const int n = group + groups * (jb + s0 + s);
+                    #pragma unroll
+                    for (int o = 0; o < NOP; ++o) {
+                        const int sv = __shfl_sync(0xffffffffu, slot_a[b][o], s0 + s, LPR);
+                        w[o][s] = __shfl_sync(0xffffffffu, w_a[b][o], s0 + s, LPR);
+                        const E* rows = sv < 0 ? init : bank;
+                        src[o][s] = reinterpret_cast<const V*>(rows + int64_t(sv < 0 ? -1 - sv : sv) * a.hd + col);
+                        load[o][s] = live && lane_on && s0 + s < batch && n < a.op[o].width;
+                    }
+                }
+                V r[NOP][STEP];
+                #pragma unroll
+                for (int s = 0; s < STEP; ++s)
+                    #pragma unroll
+#if defined(GATHER_L2)
+                    for (int o = 0; o < NOP; ++o) r[o][s] = load[o][s] ? (o == 1 ? fx_ld_ef(src[o][s]) : FX_LDB(src[o][s])) : V{};
+#else
+                    for (int o = 0; o < NOP; ++o) r[o][s] = load[o][s] ? FX_LDB(src[o][s]) : V{};
+#endif
+                #pragma unroll
+                for (int s = 0; s < STEP; ++s) {
+                    #pragma unroll
+                    for (int o = 0; o < NOP; ++o) {
+                        const E* e = reinterpret_cast<const E*>(&r[o][s]);
+                        #pragma unroll
+                        for (int i = 0; i < VEC; ++i)
+                            acc[o][i] = fmaf(w[o][s], to_float(e[i]), acc[o][i]);
+                    }
                 }
             }
-            V r[NOP][STEP];
+        }
+    } else
+#endif
+    {
+        for (int jb = 0; jb < a.per_group; jb += LPR) {
+            // Lane l reads the slot and weight of entry jb + l; loads broadcast them.
+    #if defined(GATHER_NS)
+            int kp_l = -1;
+            if (a.kpos != nullptr) {
+                const int n = group + groups * (jb + lane);
+                const bool ok = live && jb + lane < a.per_group && n < a.op[0].width;
+                kp_l = ok ? __ldg(a.kpos + row * a.op[0].width + n) : -1;
+            }
+    #endif
+            int slot_l[NOP];
+            float w_l[NOP];
             #pragma unroll
-            for (int s = 0; s < STEP; ++s)
+            for (int o = 0; o < NOP; ++o) {
+                const int n = group + groups * (jb + lane);
+                const bool ok = live && jb + lane < a.per_group && n < a.op[o].width;
+                const int64_t i = row * a.op[o].width + n;
+                slot_l[o] = ok ? load_slot(a.op[o].idx, i, a.idx64) : 0;
+                w_l[o] = ok ? load_weight(a.op[o].w, i, a.w_bf16) : 0.0f;
+            }
+    #if defined(GATHER_NS)
+            if (jb == 0) FX_PDL_WAIT_LAUNCH();   // PDL: the previous grid (DW) has completed; before any bank read
+    #endif
+            const int batch = min(LPR, a.per_group - jb);
+            for (int s0 = 0; s0 < batch; s0 += STEP) {
+                // Addresses first, then all loads: issuing a stash store between two loads would
+                // stall on the first load and serialise the rest.
+                const V* src[NOP][STEP];
+                bool load[NOP][STEP];
+                float w[NOP][STEP];
                 #pragma unroll
-#if defined(GATHER_NS)
-#if defined(GATHER_L2)
-                for (int o = 0; o < NOP; ++o) r[o][s] = load[o][s] ? (o == 1 ? fx_ld_ef(src[o][s]) : FX_LDB(src[o][s])) : V{};   // read rows evict-first
-#else
-                for (int o = 0; o < NOP; ++o) r[o][s] = load[o][s] ? FX_LDB(src[o][s]) : V{};
-#endif
-#else
-                for (int o = 0; o < NOP; ++o) r[o][s] = load[o][s] ? __ldg(src[o][s]) : V{};
-#endif
-            #pragma unroll
-            for (int s = 0; s < STEP; ++s) {
-                const int n = group + groups * (jb + s0 + s);
-#if defined(GATHER_NS)
-                if (a.kpos != nullptr) {
-                    const int kj = __shfl_sync(0xffffffffu, kp_l, s0 + s, LPR);
-                    if (kj >= 0 && in_range && lane_on && s0 + s < batch && n < a.op[0].width)
-#if defined(GATHER_L2)
-                        fx_st_ef(reinterpret_cast<V*>(stash + int64_t(kj) * a.hd), r[0][s]);   // evict-first
-#else
-                        *reinterpret_cast<V*>(stash + int64_t(kj) * a.hd) = r[0][s];
-#endif
-                } else if (a.stash != nullptr && in_range && lane_on && s0 + s < batch && n < a.op[0].width)
-#else
-                if (in_range && lane_on && s0 + s < batch && n < a.op[0].width)
-#endif
-                    *reinterpret_cast<V*>(stash + int64_t(n) * a.hd) = r[0][s];
-                // Missing entries have weight 0 and a zero row, so their update adds an exact +0.
-                #pragma unroll
-                for (int o = 0; o < NOP; ++o) {
-                    const E* e = reinterpret_cast<const E*>(&r[o][s]);
+                for (int s = 0; s < STEP; ++s) {
+                    const int n = group + groups * (jb + s0 + s);
                     #pragma unroll
-                    for (int i = 0; i < VEC; ++i)
-                        acc[o][i] = fmaf(w[o][s], to_float(e[i]), acc[o][i]);
+                    for (int o = 0; o < NOP; ++o) {
+                        const int slot = __shfl_sync(0xffffffffu, slot_l[o], s0 + s, LPR);
+                        w[o][s] = __shfl_sync(0xffffffffu, w_l[o], s0 + s, LPR);
+                        src[o][s] = reinterpret_cast<const V*>(bank + int64_t(slot) * a.hd + col);
+                        load[o][s] = live && lane_on && s0 + s < batch && n < a.op[o].width;
+                    }
+                }
+                V r[NOP][STEP];
+                #pragma unroll
+                for (int s = 0; s < STEP; ++s)
+                    #pragma unroll
+    #if defined(GATHER_NS)
+    #if defined(GATHER_L2)
+                    for (int o = 0; o < NOP; ++o) r[o][s] = load[o][s] ? (o == 1 ? fx_ld_ef(src[o][s]) : FX_LDB(src[o][s])) : V{};   // read rows evict-first
+    #else
+                    for (int o = 0; o < NOP; ++o) r[o][s] = load[o][s] ? FX_LDB(src[o][s]) : V{};
+    #endif
+    #else
+                    for (int o = 0; o < NOP; ++o) r[o][s] = load[o][s] ? __ldg(src[o][s]) : V{};
+    #endif
+                #pragma unroll
+                for (int s = 0; s < STEP; ++s) {
+                    const int n = group + groups * (jb + s0 + s);
+    #if defined(GATHER_NS)
+                    if (a.kpos != nullptr) {
+                        const int kj = __shfl_sync(0xffffffffu, kp_l, s0 + s, LPR);
+                        if (kj >= 0 && in_range && lane_on && s0 + s < batch && n < a.op[0].width)
+    #if defined(GATHER_L2)
+                            fx_st_ef(reinterpret_cast<V*>(stash + int64_t(kj) * a.hd), r[0][s]);   // evict-first
+    #else
+                            *reinterpret_cast<V*>(stash + int64_t(kj) * a.hd) = r[0][s];
+    #endif
+                    } else if (a.stash != nullptr && in_range && lane_on && s0 + s < batch && n < a.op[0].width)
+    #else
+                    if (in_range && lane_on && s0 + s < batch && n < a.op[0].width)
+    #endif
+                        *reinterpret_cast<V*>(stash + int64_t(n) * a.hd) = r[0][s];
+                    // Missing entries have weight 0 and a zero row, so their update adds an exact +0.
+                    #pragma unroll
+                    for (int o = 0; o < NOP; ++o) {
+                        const E* e = reinterpret_cast<const E*>(&r[o][s]);
+                        #pragma unroll
+                        for (int i = 0; i < VEC; ++i)
+                            acc[o][i] = fmaf(w[o][s], to_float(e[i]), acc[o][i]);
+                    }
                 }
             }
         }
@@ -303,11 +416,11 @@ struct FxGatherCap {          // what launch() would launch (plan capture)
 };
 static thread_local FxGatherCap* fx_cap = nullptr;   // non-null only inside token_gather_dc_plan
 #endif
-template <typename E, int VB, int LPR, bool HAS_Q>
+template <typename E, int VB, int LPR, bool HAS_Q, bool DR = false>
 void launch(const Args& a, dim3 grid, dim3 block, size_t smem) {
 #if defined(GATHER_NS)
     if (fx_cap != nullptr) {   // plan capture: record, do not launch
-        fx_cap->fn = reinterpret_cast<const void*>(token_gather_kernel<E, VB, LPR, HAS_Q>);
+        fx_cap->fn = reinterpret_cast<const void*>(token_gather_kernel<E, VB, LPR, HAS_Q, DR>);
         fx_cap->a = a;
         fx_cap->grid = grid;
         fx_cap->block = block;
@@ -327,26 +440,39 @@ void launch(const Args& a, dim3 grid, dim3 block, size_t smem) {
         cfg.stream = stream.stream();
         cfg.attrs = attr;
         cfg.numAttrs = 1;
-        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, token_gather_kernel<E, VB, LPR, HAS_Q>, a));
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, token_gather_kernel<E, VB, LPR, HAS_Q, DR>, a));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
     }
 #else
     auto stream = at::cuda::getCurrentCUDAStream();
 #endif
-    token_gather_kernel<E, VB, LPR, HAS_Q><<<grid, block, smem, stream>>>(a);
+    token_gather_kernel<E, VB, LPR, HAS_Q, DR><<<grid, block, smem, stream>>>(a);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <typename E, bool HAS_Q>
+template <typename E, bool HAS_Q, bool DR = false>
 void dispatch(const Args& a, int vec_bytes, dim3 grid, dim3 block, size_t smem) {
-    if (vec_bytes != 16) return launch<E, sizeof(E), 32, HAS_Q>(a, grid, block, smem);
+    if (vec_bytes != 16) return launch<E, sizeof(E), 32, HAS_Q, DR>(a, grid, block, smem);
     switch (block.x) {
-        case 8: return launch<E, 16, 8, HAS_Q>(a, grid, block, smem);
-        case 16: return launch<E, 16, 16, HAS_Q>(a, grid, block, smem);
-        default: return launch<E, 16, 32, HAS_Q>(a, grid, block, smem);
+        case 8: return launch<E, 16, 8, HAS_Q, DR>(a, grid, block, smem);
+        case 16: return launch<E, 16, 16, HAS_Q, DR>(a, grid, block, smem);
+        default: return launch<E, 16, 32, HAS_Q, DR>(a, grid, block, smem);
     }
 }
+#if defined(GATHER_NS)
+// Document reset: the DR arguments of the next token_gather_dc call on this thread (set and cleared by the _dr entry
+// points only; null for every canonical call, which then runs the canonical instantiations).
+struct FxDrIn {
+    const int* tags;
+    const int* seg;
+    const void* init;
+    int64_t init_rows;
+    uint8_t* stale[2];
+    int stale_full;
+};
+static thread_local const FxDrIn* fx_dr_next = nullptr;
+#endif
 
 }  // namespace
 
@@ -492,6 +618,27 @@ void token_gather(
     const int vb = static_cast<int>(vec_bytes);
 #if defined(GATHER_NS)
     fx_pdl_next = static_cast<int>(pdl);   // read by launch() of this call only (every call sets it first)
+    if (fx_dr_next != nullptr) {           // document reset: the DR instantiations (token_gather_dc_plan_dr)
+        const FxDrIn& d = *fx_dr_next;
+        TORCH_CHECK(a.per_group <= kDrBatches * (vb != 16 ? 32 : static_cast<int>(lanes)),
+                    "token_gather_dc_plan_dr: at most ", kDrBatches, " entry batches per row group");
+        TORCH_CHECK(!kpos.has_value(), "token_gather_dc_plan_dr: no compact rows written by the gather");
+        a.tags = d.tags;
+        a.seg = d.seg;
+        a.init = d.init;
+        a.init_rows = d.init_rows;
+        a.stale[0] = d.stale[0];
+        a.stale[1] = has_q ? d.stale[1] : nullptr;
+        a.stale_full = d.stale_full;
+        if (bank.scalar_type() == at::kBFloat16) {
+            if (has_q) dispatch<uint16_t, true, true>(a, vb, grid, block, smem);
+            else dispatch<uint16_t, false, true>(a, vb, grid, block, smem);
+        } else {
+            if (has_q) dispatch<uint32_t, true, true>(a, vb, grid, block, smem);
+            else dispatch<uint32_t, false, true>(a, vb, grid, block, smem);
+        }
+        return;
+    }
 #endif
     if (bank.scalar_type() == at::kBFloat16) {
         if (has_q) dispatch<uint16_t, true>(a, vb, grid, block, smem);
@@ -560,6 +707,69 @@ at::Tensor token_gather_dc_plan(
     at::Tensor t = at::empty({static_cast<int64_t>(sizeof(FxGatherPlan))}, at::TensorOptions().dtype(at::kByte));
     std::memcpy(t.data_ptr<uint8_t>(), &pl, sizeof(pl));
     return t;
+}
+
+// Document reset (DR) entry points: token_gather_dc / token_gather_dc_plan for the no-stash call (no compact rows) with
+// the DR instantiations: tags int32 [bank rows] (read after the PDL wait), seg int32 [index rows] (staged like idx),
+// init [init rows, hd] (bank dtype; row r of the bank reads init row r % init rows when stale), stale_k uint8 (and
+// stale_q, or an empty tensor) receiving the per-entry stale bits: [index rows, width] (stale_full 1, entry row = idx
+// row) or [tokens, width] (stale_full 0, row = the launch's token t: a per-step buffer).
+namespace {
+FxDrIn fx_dr_make(const at::Tensor& bank, const at::Tensor& idx, const std::optional<at::Tensor>& q_idx, int64_t tokens,
+                  const at::Tensor& tags, const at::Tensor& seg, const at::Tensor& init, const at::Tensor& stale_k,
+                  const at::Tensor& stale_q, int64_t stale_full) {
+    TORCH_CHECK(stale_full == 0 || stale_full == 1, "token_gather_dc_plan_dr: stale_full must be 0 or 1");
+    const auto dev = bank.device();
+    TORCH_CHECK(tags.device() == dev && tags.scalar_type() == at::kInt && tags.is_contiguous() &&
+                tags.numel() == bank.size(0), "token_gather_dc_plan_dr: tags int32 [bank rows] contiguous on the bank's device");
+    const int64_t W = idx.size(-1), irows = idx.numel() / W;
+    TORCH_CHECK(seg.device() == dev && seg.scalar_type() == at::kInt && seg.is_contiguous() && seg.numel() == irows,
+                "token_gather_dc_plan_dr: seg int32 [index rows] contiguous");
+    TORCH_CHECK(init.device() == dev && init.scalar_type() == bank.scalar_type() && init.dim() == 2 &&
+                init.is_contiguous() && init.size(1) == bank.size(1) && init.size(0) >= 1 &&
+                init.size(0) <= std::numeric_limits<int>::max() && reinterpret_cast<uintptr_t>(init.data_ptr()) % 16 == 0,
+                "token_gather_dc_plan_dr: init_bank [rows, hd] in the bank dtype, contiguous, 16-byte aligned");
+    const auto ck = [&](const at::Tensor& st, int64_t width, const char* what) {
+        TORCH_CHECK(st.device() == dev && st.scalar_type() == at::kByte && st.is_contiguous() &&
+                    st.numel() == (stale_full ? irows : tokens) * width, "token_gather_dc_plan_dr: ", what,
+                    " uint8 [", (stale_full ? "index rows" : "tokens"), ", width] contiguous");
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(st.data_ptr()), b0 = reinterpret_cast<uintptr_t>(bank.data_ptr());
+        TORCH_CHECK(a0 >= b0 + bank.nbytes() || b0 >= a0 + st.nbytes(), "token_gather_dc_plan_dr: stale bits overlap the bank");
+    };
+    ck(stale_k, W, "stale_k");
+    FxDrIn d{};
+    d.tags = tags.data_ptr<int>();
+    d.seg = seg.data_ptr<int>();
+    d.init = init.data_ptr();
+    d.init_rows = init.size(0);
+    d.stale[0] = stale_k.data_ptr<uint8_t>();
+    d.stale[1] = nullptr;
+    if (stale_q.numel() > 0) {
+        TORCH_CHECK(q_idx.has_value(), "token_gather_dc_plan_dr: stale_q without a read operand");
+        ck(stale_q, q_idx->size(-1), "stale_q");
+        d.stale[1] = stale_q.data_ptr<uint8_t>();
+    }
+    d.stale_full = static_cast<int>(stale_full);
+    return d;
+}
+struct FxDrScope {   // sets fx_dr_next for one call, clears it on every exit
+    explicit FxDrScope(const FxDrIn* d) { fx_dr_next = d; }
+    ~FxDrScope() { fx_dr_next = nullptr; }
+};
+}  // namespace
+
+at::Tensor token_gather_dc_plan_dr(
+    at::Tensor bank, at::Tensor idx, at::Tensor w, at::Tensor out,
+    std::optional<at::Tensor> q_idx, std::optional<at::Tensor> q_w, std::optional<at::Tensor> q_out,
+    int64_t row0_max, int64_t out_row0, int64_t tokens, int64_t chunk,
+    int64_t vec_bytes, int64_t lanes, int64_t groups, int64_t tpc,
+    at::Tensor tags, at::Tensor seg, at::Tensor init, at::Tensor stale_k, at::Tensor stale_q, int64_t stale_full)
+{
+    const FxDrIn d = fx_dr_make(bank, idx, q_idx, tokens, tags, seg, init, stale_k, stale_q, stale_full);
+    const at::Tensor snap0 = at::empty({0}, bank.options());
+    FxDrScope scope(&d);
+    return token_gather_dc_plan(bank, idx, w, snap0, out, q_idx, q_w, q_out, row0_max, out_row0, tokens, chunk,
+                                vec_bytes, lanes, groups, tpc);
 }
 
 void token_gather_dc_step(at::Tensor plan, int64_t row0, int64_t valid, int64_t pdl)
@@ -673,6 +883,12 @@ at::Tensor token_gather_dc_plan(
     int64_t vec_bytes, int64_t lanes, int64_t groups, int64_t tpc);
 void token_gather_dc_step(at::Tensor plan, int64_t row0, int64_t valid, int64_t pdl);
 int64_t token_gather_dc_launch_addr();
+at::Tensor token_gather_dc_plan_dr(
+    at::Tensor bank, at::Tensor idx, at::Tensor w, at::Tensor out,
+    std::optional<at::Tensor> q_idx, std::optional<at::Tensor> q_w, std::optional<at::Tensor> q_out,
+    int64_t row0_max, int64_t out_row0, int64_t tokens, int64_t chunk,
+    int64_t vec_bytes, int64_t lanes, int64_t groups, int64_t tpc,
+    at::Tensor tags, at::Tensor seg, at::Tensor init, at::Tensor stale_k, at::Tensor stale_q, int64_t stale_full);
 #endif
 """
 

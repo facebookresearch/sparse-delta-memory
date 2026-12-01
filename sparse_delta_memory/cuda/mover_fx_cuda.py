@@ -48,6 +48,10 @@ at::Tensor fx_dw_plan(at::Tensor bank, at::Tensor dv, int64_t dv_step_rows, at::
                       int64_t nu, at::Tensor maps, int64_t bankb, int64_t quant, at::Tensor payload, at::Tensor scale,
                       int64_t portable, int64_t smem_cap);
 void fx_dw_step(at::Tensor plan, int64_t ti, int64_t pdl);
+at::Tensor fx_dw_plan_dr(at::Tensor bank, at::Tensor dv, int64_t dv_step_rows, at::Tensor krec, at::Tensor tb,
+                         at::Tensor segb, at::Tensor snapc, int64_t sb_step, int64_t P, int64_t C, int64_t K, int64_t nw,
+                         int64_t nu, at::Tensor maps, int64_t bankb, int64_t smem_cap, at::Tensor stale, int64_t stale_step,
+                         at::Tensor tags, at::Tensor seg, at::Tensor init);
 int64_t fx_q_capacity(int64_t quant, int64_t w2, int64_t bf, int64_t nw, int64_t t2d, int64_t allon, int64_t cluster,
                       int64_t smem);
 int64_t fx_tri_desc_size();
@@ -278,6 +282,20 @@ struct FxGeo {
     int tok_bytes;        // shared bytes of the token rows (128-aligned)
     uint32_t row_bytes;   // hd * sizeof(element): bytes of one bank row
 };
+// Document reset (the DRK instantiations of fx_dw_kernel; zero / unused in every other plan, a kernel parameter of every
+// DW kernel so that one launch statement serves all): stale = the token gather's per-entry stale bits of this call
+// (uint8 [rows, W], entry row (ti * stale_step + p * C + token) * W + lane; stale_step = P * C for an every-step buffer,
+// 0 for a per-step one), tags int32 [bank rows] (written here: tag[slot] = 1 + the seg of each stored group; 0: never
+// stored in this call), seg int32 staged [N * C], init the initial bank M0 [init_rows, hd] in the bank dtype.
+struct FxDr {
+    const uint8_t* stale;
+    int64_t stale_step;
+    int32_t* tags;
+    const int32_t* seg;
+    const void* init;
+    int64_t init_rows;
+    int32_t W;
+};
 
 // A quantized walk's rows (QUANT_HELPERS), before the walk, over q_batches: load(sl, n, v) reads the lane's columns of
 // the pre-write rows of slots sl[j < n] into v (a V); amax(v, a) gives each lane's |max| a[j] over them (0 for inactive
@@ -425,12 +443,19 @@ __device__ __forceinline__ void q_rows_cta(const E* __restrict__ bank, const FxG
 // (launched slice-fastest) and q_rows writes the rows before the PDL wait (overlapping the dual matmul).
 // SE: the compact snapshot's element type: E, or bf16 rows of a float32 bank's WR walk (snapshot_quant bf16: each group's
 // pre-write row rounded to bf16, RN, at its dense row; the bank update is the same walk and arithmetic as with SE = E).
-template <typename E, int NW, int NU, bool T2D, bool BANKB, bool PF, bool WR, bool BIG, int QUANT = 0, typename SE = E>
+// DRK (document reset; BANKB, one slice, !PF, unquantized, SE = E, no tail variant): per valid group, stale = the gather's
+// stale bit of its LAST entry, last_w = its LAST is not followed (next sorted position of the chunk) by a valid record of
+// the same slot (Phase 1 sorts stably by slot: a slot's (slot, seg) groups are adjacent, seg increasing). Only last_w groups
+// store bank[slot] (and set tag[slot] = 1 + the group's seg); their base row is init[slot % init_rows] when stale, else
+// bank[slot]. WR rows are the raw pre-step bank rows of every valid group. With no stale entry and one group per slot the
+// walk's ops and bits are the DRK-less kernel's.
+template <typename E, int NW, int NU, bool T2D, bool BANKB, bool PF, bool WR, bool BIG, int QUANT = 0, typename SE = E,
+          bool DRK = false>
 __global__ void __launch_bounds__(NW * 32, (NW <= 8 ? 2 : 1)) fx_dw_kernel(
     E* __restrict__ bank, const float* __restrict__ dv, int64_t dv_step_rows,
     const uint4* __restrict__ krec, const int32_t* __restrict__ tb, const int32_t* __restrict__ segb,
     SE* __restrict__ snapc, int64_t sb_step, int ti, FxGeo g,
-    const __grid_constant__ CUtensorMap map_rows, const __grid_constant__ CUtensorMap map_tok) {
+    const __grid_constant__ CUtensorMap map_rows, const __grid_constant__ CUtensorMap map_tok, const FxDr dr) {
     static_assert(std::is_same<SE, E>::value ||
                       (std::is_same<E, float>::value && std::is_same<SE, __nv_bfloat16>::value && BANKB && WR && !PF &&
                        (QUANT & 7) == 0),
@@ -458,6 +483,8 @@ __global__ void __launch_bounds__(NW * 32, (NW <= 8 ? 2 : 1)) fx_dw_kernel(
     static_assert(!kAllSl || T2D, "fx_dw_kernel: the all-slices quantized form is for column-sliced heads");
     static_assert(!kUneven || (BANKB && !PF && T2D && QF == 0), "fx_dw_kernel: uneven slices: bank-direct, unquantized");
     static_assert(!kScalar || (BANKB && !PF && QF == 0 && !kUneven), "fx_dw_kernel: SCALAR: bank-direct, unquantized");
+    static_assert(!DRK || (BANKB && !PF && !T2D && QUANT == 0 && std::is_same<SE, E>::value),
+                  "fx_dw_kernel: DRK: the bank-direct one-slice unquantized walk");
     extern __shared__ __align__(128) unsigned char smem[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int b = blockIdx.x;
@@ -566,6 +593,66 @@ fx_slice:   // kAllSl: the next slice of this CTA's tiles restarts here (the end
     uint4 r1 = ld_rec(kr, s + 32 + lane, e);
     uint4 r2 = ld_rec(kr, s + 64 + lane, e);
     uint4 r3 = ld_rec(kr, s + 96 + lane, e);
+    // DRK: the stale bit (this step's gather: completed before the dual matmul launched) of each valid LAST of a record
+    // batch (0 otherwise); batches 0-2 before the PDL wait, then two batches ahead in the walk.
+    uint32_t dsb0 = 0u, dsb1 = 0u, dsb2 = 0u;
+    auto dr_load = [&](const uint4& r) -> uint32_t {
+        if ((r.x & (kLast | kInvalid)) != kLast) return 0u;
+        const int tk = static_cast<int>((r.x >> 9) & 0xFFu), en = static_cast<int>(r.x & 0xFFu);
+        return __ldcg(dr.stale + ((static_cast<int64_t>(ti) * dr.stale_step + static_cast<int64_t>(p) * C + tk) * dr.W + en));
+    };
+    if constexpr (DRK) {
+        dsb0 = dr_load(r0);
+        dsb1 = dr_load(r1);
+        dsb2 = dr_load(r2);
+        // Before the PDL wait (overlapping the dual matmul), over the tile's records: tag[slot] = 1 + seg for each stored
+        // (last_w) group, and (WR) the compact rows = the raw pre-step bank rows of every valid group at their dense
+        // rows (drow0 + ordinal in the tile, the walk's order). Safe here: the bank rows were last written by the
+        // previous step's DW (complete: this step's gather waited for it and completed before the dual launched) and
+        // are stored by this DW only after its wait; no launch reads tags while this grid runs (the next step's gather
+        // reads them after waiting for this grid).
+        int dn = 0;
+        for (int pa = s; pa < e; pa += 32) {
+            const uint4 ra = ld_rec(kr, pa + lane, e);
+            const uint4 rn = ld_rec(kr, pa + 32, e);                 // the next batch's first position (uniform)
+            const bool va = (ra.x & (kLast | kInvalid)) == kLast;
+            const uint32_t mla = __ballot_sync(kFull, va);
+            const uint32_t dnx = __shfl_down_sync(kFull, ra.x, 1), dny = __shfl_down_sync(kFull, ra.y, 1);
+            const uint32_t nxx = lane == 31 ? rn.x : dnx, nxy = lane == 31 ? rn.y : dny;
+            if (va && ((nxx & kInvalid) != 0u || nxy != ra.y) && sl == 0)
+                dr.tags[ra.y] = 1 + __ldg(dr.seg + chunk * C + static_cast<int>((ra.x >> 9) & 0xFFu));   // 1 + seg
+            if constexpr (WR) {
+                uint32_t mm = mla;
+                int k = 0;
+                while (mm != 0u) {                                   // warp-uniform
+                    uint32_t sq[8];
+                    int nq = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        sq[j] = 0u;
+                        if (mm != 0u) {
+                            const int b = __ffs(mm) - 1;
+                            mm &= mm - 1u;
+                            sq[j] = BIG ? __shfl_sync(kFull, ra.y, b) : __shfl_sync(kFull, ra.y, b) * g.row_bytes;
+                            nq = j + 1;
+                        } else {
+                            (void)__shfl_sync(kFull, ra.y, 0);   // keep every lane in the shuffles
+                        }
+                    }
+                    RowT q[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        q[j] = j < nq ? __ldcg(reinterpret_cast<const RowT*>(fx_row<BIG>(bank_lane, sq[j], g.row_bytes)))
+                                      : make_zero_row<RowT>();
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        if (j < nq && on) st_raw(snapc + ((drow0 + dn + k + j) * g.hd + snap_col), q[j]);
+                    k += nq;
+                }
+                dn += __popc(mla);
+            }
+        }
+    }
     if (lane == 0) {
         for (int u = 0; u < NU && u < nunits; ++u) issue_unit(u);
     }
@@ -648,6 +735,11 @@ fx_slice:   // kAllSl: the next slice of this CTA's tiles restarts here (the end
             r1 = r2;
             r2 = r3;
             r3 = ld_rec(kr, s + 32 * (bi + 3) + lane, e);
+            if constexpr (DRK) {   // batch bi + 2's stale bits (its records were loaded one batch ago)
+                dsb0 = dsb1;
+                dsb1 = dsb2;
+                dsb2 = dr_load(r2);
+            }
         }
         const uint32_t x = r0.x;
         const uint32_t ml = __ballot_sync(kFull, (x & (kLast | kInvalid)) == kLast);   // valid LASTs: emit
@@ -655,6 +747,19 @@ fx_slice:   // kAllSl: the next slice of this CTA's tiles restarts here (the end
         const uint32_t tokoff = static_cast<uint32_t>(min(static_cast<int>((x >> 9) & 0xFFu), C - 1) * SW);
         // {token offset, scale, row bytes (BIG: row index), cpe}
         rec_s[lane] = make_uint4(tokoff, r0.z, BIG ? r0.y : r0.y * g.row_bytes, r0.w);
+        // DRK, per position of the batch (lane): dsel = 0xFFFFFFFF (no bank store: not a valid LAST, or last_w == 0),
+        // 0xFFFFFFFE (store, base bank[slot]) or the init row slot % init_rows (store, base M0: stale). last_w: the next
+        // sorted position (the next lane; lane 31: the next batch's lane 0) is padding or another slot. Positions past
+        // the tile end read as padding: DR tiles end at slot-run starts (da2_tiles_dr), so a slot's last group is in its
+        // tile. Tags and WR compact rows: before the PDL wait (above). Stale bits: loaded two batches ahead (dr_load).
+        uint32_t dsel = 0xFFFFFFFFu;
+        if constexpr (DRK) {
+            const uint32_t dnx = __shfl_down_sync(kFull, r0.x, 1), dny = __shfl_down_sync(kFull, r0.y, 1);
+            const uint32_t d1x = __shfl_sync(kFull, r1.x, 0), d1y = __shfl_sync(kFull, r1.y, 0);
+            const uint32_t nxx = lane == 31 ? d1x : dnx, nxy = lane == 31 ? d1y : dny;
+            if ((x & (kLast | kInvalid)) == kLast && ((nxx & kInvalid) != 0u || nxy != r0.y))
+                dsel = dsb0 != 0u ? r0.y % static_cast<uint32_t>(dr.init_rows) : 0xFFFFFFFEu;
+        }
         if constexpr (PF) {
             // Base rows of this batch's valid LASTs (ml), bank[slot] -> pfb row j (position pos0 + j): lanes 0-15 copy
             // row 2i, lanes 16-31 row 2i + 1, 16 bytes per lane per row. The previous batch's reads of pfb precede
@@ -699,7 +804,19 @@ fx_slice:   // kAllSl: the next slice of this CTA's tiles restarts here (the end
                     rc[j] = *reinterpret_cast<const uint2*>(
                         reinterpret_cast<const unsigned char*>(rec_s + k8 + j) + 8);   // {row bytes, cpe}
                     bv[j] = make_zero_row<RowT>();
-                    if (l8 & (1u << j)) {
+                    if constexpr (DRK) {
+                        // one base row per stored group: the raw pre-step row, or the M0 row when stale; none for a
+                        // group with last_w == 0 (nothing stored; its compact row was written before the wait)
+                        const uint32_t dj = __shfl_sync(kFull, dsel, k8 + j);
+                        if (l8 & (1u << j)) {
+                            if (dj == 0xFFFFFFFEu)
+                                bv[j] = __ldcg(reinterpret_cast<const RowT*>(fx_row<BIG>(bank_lane, rc[j].x, g.row_bytes)));
+                            else if (dj != 0xFFFFFFFFu)
+                                bv[j] = __ldg(reinterpret_cast<const RowT*>(
+                                    reinterpret_cast<const unsigned char*>(static_cast<const E*>(dr.init) + coff) +
+                                    static_cast<uint64_t>(dj) * g.row_bytes));
+                        }
+                    } else if (l8 & (1u << j)) {
                         if constexpr (PF) {
                             bv[j] = *reinterpret_cast<const RowT*>(pfb + (k8 + j) * RB + ring_off);   // prefetched
                         } else if constexpr (kScalar) {
@@ -712,6 +829,8 @@ fx_slice:   // kAllSl: the next slice of this CTA's tiles restarts here (the end
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     fma4(acc, rr[j].y, xx[j]);
+                    uint32_t djs = 0xFFFFFFFEu;
+                    if constexpr (DRK) djs = __shfl_sync(kFull, dsel, k8 + j);
                     if (l8 & (1u << j)) {
                         const float cpe = __uint_as_float(rc[j].y);
                         const float4 base = cvt4(bv[j]);
@@ -722,10 +841,12 @@ fx_slice:   // kAllSl: the next slice of this CTA's tiles restarts here (the end
                         o.w = fmaf(base.w, cpe, acc.w);
                         if constexpr (kScalar) {
                             if (on) st4_n(reinterpret_cast<E*>(fx_row<BIG>(bank_lane, rc[j].x, g.row_bytes)), o, nv);
+                        } else if constexpr (DRK) {
+                            if (on && djs != 0xFFFFFFFFu) st4(reinterpret_cast<E*>(fx_row<BIG>(bank_lane, rc[j].x, g.row_bytes)), o);
                         } else {
                             if (on) st4(reinterpret_cast<E*>(fx_row<BIG>(bank_lane, rc[j].x, g.row_bytes)), o);
                         }
-                        if constexpr (WR) {
+                        if constexpr (WR && !DRK) {
                             // the group's dense row: ordinal done + (valid LASTs of this sub-batch before position j)
                             const int64_t row = drow0 + done + __popc(l8 & ((1u << j) - 1u));
                             if constexpr (!std::is_same<SE, E>::value) {   // bf16 rows of a float32 bank: RN
@@ -829,7 +950,7 @@ __global__ void __launch_bounds__(NW * 32, (NW <= 8 ? 2 : 1)) fx_dw2_kernel(
     __nv_bfloat16* __restrict__ bank, const float* __restrict__ dv, int64_t dv_step_rows,
     const uint4* __restrict__ krec, const int32_t* __restrict__ tb, const int32_t* __restrict__ segb,
     __nv_bfloat16* __restrict__ snapc, int64_t sb_step, int ti, FxGeo g,
-    const __grid_constant__ CUtensorMap map_rows, const __grid_constant__ CUtensorMap map_tok) {
+    const __grid_constant__ CUtensorMap map_rows, const __grid_constant__ CUtensorMap map_tok, const FxDr dr_unused) {
     constexpr int QF = QUANT & 7;                  // variant bits as in fx_dw_kernel (no tail bits on this walk)
     constexpr bool kQC = QF == 1 || QF == 2;       // the cluster form
     constexpr bool kAllSl = QF >= 5;               // the all-slices form (as fx_dw_kernel's): slice pairs walked in turn
@@ -1196,6 +1317,7 @@ struct FxPlan {
     FxGeo g;
     CUtensorMap mrows;              // 64-byte aligned by its type
     CUtensorMap mtok;
+    FxDr dr;                        // document reset (DRK plans); zero otherwise
 };
 constexpr uint64_t kPlanMagic = 0x464750314e414c50ull;
 
@@ -1278,7 +1400,7 @@ bool fx_portable_image(const void* fn) {
 FxPlan fx_plan_make(at::Tensor bank, at::Tensor dv, int64_t dv_step_rows, at::Tensor krec, at::Tensor tb,
                     at::Tensor segb, at::Tensor snapc, int64_t sb_step, int64_t P, int64_t C, int64_t K, int64_t nw,
                     int64_t nu, at::Tensor maps, int64_t bankb, int64_t quant, at::Tensor payload, at::Tensor scale,
-                    int64_t portable, int64_t smem_cap) {
+                    int64_t portable, int64_t smem_cap, const FxDr* drp = nullptr) {
     TORCH_CHECK((portable == 0 || portable == 1) && smem_cap > 0 && smem_cap <= 227 * 1024,
                 "fx_dw: portable must be 0 or 1 and smem_cap in (0, 227 KiB]");
     TORCH_CHECK(bankb == 1 || bankb == 3 || bankb == 4 || bankb == 5, "fx_dw: bankb must be 1 (bank-direct), "
@@ -1523,7 +1645,33 @@ FxPlan fx_plan_make(at::Tensor bank, at::Tensor dv, int64_t dv_step_rows, at::Te
 // float32 banks: the bank-direct walk, 64-bit row offsets, with (WR) or without the compact-snapshot write.
 #define FX_DW_F(NW_) { if (wr) { if (t2d) FX_DWE(float, NW_, 2, true, true, false, true, true) else FX_DWE(float, NW_, 2, false, true, false, true, true) } \
                        else { if (t2d) FX_DWE(float, NW_, 2, true, true, false, false, true) else FX_DWE(float, NW_, 2, false, true, false, false, true) } }
-    if (s16) {         // fx_dw_kernel<float, NW, 2, T2D, true, false, true, true, 0 / 16 / 32, bf16> (nw 8 / 16)
+// Document reset: fx_dw_kernel<E, NW, 2, false, true, false, WR, BIG, 0, E, true> (one slice, bank-direct, unquantized).
+#define FX_DRK(E_, NW_, WR_, BIG_)                                                                \
+    {                                                                                             \
+        auto kf = fx_dw_kernel<E_, NW_, 2, false, true, false, WR_, BIG_, 0, E_, true>;           \
+        set_smem(kf, smem);                                                                       \
+        pl.fn = reinterpret_cast<const void*>(kf);                                                \
+        pl.threads = NW_ * 32;                                                                    \
+    }
+#define FX_DRB(NW_) { if (wr) { if (big) FX_DRK(__nv_bfloat16, NW_, true, true) else FX_DRK(__nv_bfloat16, NW_, true, false) } \
+                      else { if (big) FX_DRK(__nv_bfloat16, NW_, false, true) else FX_DRK(__nv_bfloat16, NW_, false, false) } }
+#define FX_DRF(NW_) { if (wr) FX_DRK(float, NW_, true, true) else FX_DRK(float, NW_, false, true) }
+    if (drp != nullptr) {
+        TORCH_CHECK(!s16 && !scalar && !uneven && !w2 && !t2d && quant == 0 && (bankb == 1 || bankb == 3) && !portable,
+                    "fx_dw: document reset runs the bank-direct one-slice unquantized walk on the modern backend only");
+        if (bf) {
+            if (nw == 8) FX_DRB(8)
+            else if (nw == 16) FX_DRB(16)
+            else if (nw == 4) FX_DRB(4)
+            else TORCH_CHECK(false, "fx_dw: unsupported document-reset nw = ", nw);
+        } else {
+            if (nw == 8) FX_DRF(8)
+            else if (nw == 16) FX_DRF(16)
+            else TORCH_CHECK(false, "fx_dw: unsupported document-reset nw = ", nw);
+        }
+        pl.dr = *drp;
+    }
+    else if (s16) {         // fx_dw_kernel<float, NW, 2, T2D, true, false, true, true, 0 / 16 / 32, bf16> (nw 8 / 16)
         TORCH_CHECK(nw == 8 || nw == 16, "fx_dw: bf16 compact rows of a float32 bank: 8 or 16 warps");
         if (nw == 8) FX_S16N(8) else FX_S16N(16)
     }
@@ -1556,6 +1704,9 @@ FxPlan fx_plan_make(at::Tensor bank, at::Tensor dv, int64_t dv_step_rows, at::Te
         else if (nw == 4) FX_DW_B(4)
         else TORCH_CHECK(false, "fx_dw: unsupported bank-direct nw = ", nw);
     }
+#undef FX_DRF
+#undef FX_DRB
+#undef FX_DRK
 #undef FX_S16N
 #undef FX_S16
 #undef FX_DW_SF
@@ -1593,7 +1744,7 @@ void fx_launch_plan(const FxPlan& pl, int64_t ti, int64_t pdl) {
     int tii = static_cast<int>(ti);     // ti <= ti_max <= INT32_MAX
     void* args[] = {(void*)&a.bank, (void*)&a.dv, (void*)&a.dv_step_rows, (void*)&a.krec, (void*)&a.tb,
                     (void*)&a.segb, (void*)&a.snapc, (void*)&a.sb_step, (void*)&tii, (void*)&a.g, (void*)&a.mrows,
-                    (void*)&a.mtok};
+                    (void*)&a.mtok, (void*)&a.dr};
     auto stream = at::cuda::getCurrentCUDAStream();
     if (pdl == 1 || a.cluster > 1) {
         cudaLaunchAttribute attr[2];
@@ -1635,6 +1786,43 @@ at::Tensor fx_dw_plan(at::Tensor bank, at::Tensor dv, int64_t dv_step_rows, at::
     const at::cuda::CUDAGuard guard(bank.device());
     const FxPlan pl = fx_plan_make(bank, dv, dv_step_rows, krec, tb, segb, snapc, sb_step, P, C, K, nw, nu, maps, bankb,
                                    quant, payload, scale, portable, smem_cap);
+    at::Tensor out = at::empty({static_cast<int64_t>(sizeof(FxPlan))}, at::TensorOptions().dtype(at::kByte));
+    std::memcpy(out.data_ptr<uint8_t>(), &pl, sizeof(FxPlan));
+    return out;
+}
+
+// fx_dw_plan with the document reset (DRK instantiation): stale uint8 [N * C, W] (stale_step = P * C) or [P * C, W]
+// (stale_step 0), tags int32 [bank rows], seg int32 [N * C] (staged), init [init_rows, hd] in the bank dtype.
+at::Tensor fx_dw_plan_dr(at::Tensor bank, at::Tensor dv, int64_t dv_step_rows, at::Tensor krec, at::Tensor tb,
+                         at::Tensor segb, at::Tensor snapc, int64_t sb_step, int64_t P, int64_t C, int64_t K, int64_t nw,
+                         int64_t nu, at::Tensor maps, int64_t bankb, int64_t smem_cap, at::Tensor stale, int64_t stale_step,
+                         at::Tensor tags, at::Tensor seg, at::Tensor init) {
+    const at::cuda::CUDAGuard guard(bank.device());
+    const auto dev = bank.device();
+    TORCH_CHECK(krec.dim() == 3 && C >= 1 && krec.size(1) % C == 0, "fx_dw_dr: krec [N, C * W, 4]");
+    const int64_t N = krec.size(0), W = krec.size(1) / C;
+    TORCH_CHECK(W >= 1 && W <= 256, "fx_dw_dr: W in 1..256");
+    TORCH_CHECK(stale_step == 0 || stale_step == P * C, "fx_dw_dr: stale_step is 0 or P * C");
+    TORCH_CHECK(stale.device() == dev && stale.scalar_type() == at::kByte && stale.is_contiguous() &&
+                stale.numel() == (stale_step ? N * C : P * C) * W, "fx_dw_dr: stale uint8 [rows, W]");
+    TORCH_CHECK(tags.device() == dev && tags.scalar_type() == at::kInt && tags.is_contiguous() && tags.numel() == bank.size(0),
+                "fx_dw_dr: tags int32 [bank rows]");
+    TORCH_CHECK(seg.device() == dev && seg.scalar_type() == at::kInt && seg.is_contiguous() && seg.numel() == N * C,
+                "fx_dw_dr: seg int32 [N * C]");
+    TORCH_CHECK(init.device() == dev && init.scalar_type() == bank.scalar_type() && init.dim() == 2 && init.is_contiguous() &&
+                init.size(1) == bank.size(1) && init.size(0) >= 1 && init.size(0) < (int64_t(1) << 31) - 2 &&
+                reinterpret_cast<uintptr_t>(init.data_ptr()) % 16 == 0, "fx_dw_dr: init_bank [rows, hd], bank dtype, aligned");
+    FxDr d{};
+    d.stale = stale.data_ptr<uint8_t>();
+    d.stale_step = stale_step;
+    d.tags = tags.data_ptr<int32_t>();
+    d.seg = seg.data_ptr<int32_t>();
+    d.init = init.data_ptr();
+    d.init_rows = init.size(0);
+    d.W = static_cast<int32_t>(W);
+    const FxPlan pl = fx_plan_make(bank, dv, dv_step_rows, krec, tb, segb, snapc, sb_step, P, C, K, nw, nu, maps, bankb,
+                                   0, at::empty({0}, bank.options().dtype(at::kByte)),
+                                   at::empty({0}, bank.options().dtype(at::kFloat)), 0, smem_cap, &d);
     at::Tensor out = at::empty({static_cast<int64_t>(sizeof(FxPlan))}, at::TensorOptions().dtype(at::kByte));
     std::memcpy(out.data_ptr<uint8_t>(), &pl, sizeof(FxPlan));
     return out;
@@ -1787,7 +1975,7 @@ def _module():
         cpp_sources=_CPP,
         cuda_sources=_CUDA,
         functions=("fx_maps", "fx_maps2", "fx_dw_plan", "fx_dw_step", "fx_q_capacity", "fx_tri_desc_size",
-                   "fx_fwd_steps"),
+                   "fx_fwd_steps", "fx_dw_plan_dr"),
         headers=headers(),
         extra_cuda_cflags=("-O3", "-lineinfo"),
         extra_ldflags=("-ldl",),
@@ -2156,8 +2344,13 @@ def quant_supported(bank, chunk_size, quant):
 _NOQ = torch.empty(0, dtype=torch.uint8)   # placeholder payload / scale of unquantized plans (never read)
 
 
+def nsl_of(head_dim) -> int:
+    """Column slices of a head (one per 128 columns, rounded up)."""
+    return -(-head_dim // 128)
+
+
 def make_dw_fx(bank, delta_v, krec, tb, segb, snapc, *, chunk_size, num_parallel, dv_rows, sb_step, nw, K,
-               bankb=False, snapw=False, w2=False, quant=0, payload=None, scale=None):
+               bankb=False, snapw=False, w2=False, quant=0, payload=None, scale=None, dr=None):
     """Step launcher of this DW over mover_da2_cuda's records / tiles / segb and a dense snapc ([rows, hd] view): row
     (ti * sb_step + p) * n + g of chunk p's g-th valid group (sb_step = P: the saving forward's every-step snapshot;
     0: a one-step buffer, the no-grad forward). bankb (required): base rows from bank[slot]; snapc / segb are not read
@@ -2202,8 +2395,16 @@ def make_dw_fx(bank, delta_v, krec, tb, segb, snapc, *, chunk_size, num_parallel
     # The launch checks run once per factory call; each step passes only the plan and ti (same kernel, same arguments,
     # same launch). The plan holds raw pointers: the launcher keeps every tensor it names alive.
     qpay = payload.view(-1, hd if (quant & 3) == 1 else hd // 2) if quant else _NOQ
-    plan = mod.fx_dw_plan(bank, delta_v, dv_rows, krec, tb, segb, snap2, sb_step, num_parallel, chunk_size, K, nw,
-                          nu, maps, bk, quant, qpay, scale.view(-1) if quant else _NOQ, int(portable), limit)
+    if dr is not None:
+        # Document reset (dict stale, stale_step, tags, seg, init): the DRK instantiation of the one-slice bank-direct
+        # walk (fx_dw_plan_dr checks the rest); no other DW form takes it.
+        if w2 or quant or portable or nsl_of(hd) != 1:
+            raise RuntimeError("make_dw_fx: document reset needs the one-slice unquantized bank-direct walk (modern GPU)")
+        plan = mod.fx_dw_plan_dr(bank, delta_v, dv_rows, krec, tb, segb, snap2, sb_step, num_parallel, chunk_size, K, nw,
+                                 nu, maps, bk, limit, dr["stale"], int(dr["stale_step"]), dr["tags"], dr["seg"], dr["init"])
+    else:
+        plan = mod.fx_dw_plan(bank, delta_v, dv_rows, krec, tb, segb, snap2, sb_step, num_parallel, chunk_size, K, nw,
+                              nu, maps, bk, quant, qpay, scale.view(-1) if quant else _NOQ, int(portable), limit)
     if quant:
         STATS["fx_dw_q"] = STATS.get("fx_dw_q", 0) + 1   # quantized-row DW factory calls (reachability counter)
     step = mod.fx_dw_step
@@ -2220,7 +2421,7 @@ def make_dw_fx(bank, delta_v, krec, tb, segb, snapc, *, chunk_size, num_parallel
     launch.set_pdl = set_pdl
     launch.fx_plan = plan              # the fused deterministic step loop launches this plan (with fx_pdl[0])
     launch.fx_pdl = pdl
-    launch._fx_keep = (bank, delta_v, krec, tb, segb, snap2, maps, plan, qpay, scale)
+    launch._fx_keep = (bank, delta_v, krec, tb, segb, snap2, maps, plan, qpay, scale, dr)
 
     nsl = -(-hd // 128)
     launch.geom = dict(nw=nw, nu=0 if bankb else nu, K=K, fx=True, bankb=bankb, pf=False, snapw=snapw, big=big or bool(quant),

@@ -92,7 +92,7 @@ mode alike:
 |---|---|
 | may need a backward | the chunked op, saving what its backward reads |
 | no backward, T > 1 | the chunked op without saved state: the snapshot and `delta_v` are per-step scratch and the chunks run in bounded slabs, so working memory does not grow with T |
-| no backward, T == 1 | one decode launch (write and read of all streams); its arguments are checked only when the bank's layout changes |
+| no backward, T == 1, no `cu_seqlens` | one decode launch (write and read of all streams); its arguments are checked only when the bank's layout changes |
 
 Run inference under `torch.no_grad()` or `torch.inference_mode()`. An eval-mode call under
 grad computes the training gradients.
@@ -107,6 +107,13 @@ mover, and compact snapshots of `2**31` rows or more 64-bit row offsets in the b
 `memory_ops.last_dispatch()` returns the launch decisions of the latest op call (updated on eager
 calls and captures, never by graph replays; it reads no tensor values).
 
+## Packed documents
+
+`layer(x, cu_seqlens=cu_seqlens)` (FlashAttention / FLA variable-length offsets over the flattened
+batch x tokens, with every row boundary among them) runs every packed document from the initial
+memory, as if it were alone; see the repository README, "Packed documents", for the guarantees and
+the configurations it serves.
+
 ## Supported inputs and limits
 
 No fallback paths: one native kernel family per supported GPU class, and an explicit error otherwise.
@@ -118,7 +125,7 @@ No fallback paths: one native kernel family per supported GPU class, and an expl
 | `slots_per_head` | a perfect square, `side <= 65535`; with `product_key_factor_dims`, their product | `ValueError` at construction |
 | `product_key_factor_dims` | `None`, or 1 to 512 positive ints (at most `2**31 - 1` columns in total) | `ValueError` at construction |
 | `snapshot_quant` | `none`, `bf16`, `fp8`, `int4`; it only affects what training saves for the backward: inference (calls without a backward) is identical to `snapshot_quant="none"` | `ValueError` at construction |
-| `snapshot_quant` `fp8` / `int4` on a call that may need a backward | head_dim <= 16384 that splits into `ceil(head_dim / 128)` equal column slices whose width is a multiple of 8 (bfloat16 bank) or of 4 (float32 bank), e.g. 64, 128, 480, 960, 1024, 2048; int4 snapshots on a float32 bank need slices whose width is a multiple of 8: slices 4 mod 8 columns wide (e.g. head_dim 12, 36, 100, 136, 200, 300) are refused (support is planned for 2.0.1). | `UnsupportedConfigurationError` (a `ValueError`) in the forward, before the op does any work, naming the reason; calls without a backward and `snapshot_quant` `none` are not limited |
+| `snapshot_quant` `fp8` / `int4` on a call that may need a backward | head_dim <= 16384 that splits into `ceil(head_dim / 128)` equal column slices whose width is a multiple of 8 (bfloat16 bank) or of 4 (float32 bank), e.g. 64, 128, 480, 960, 1024, 2048; int4 snapshots on a float32 bank need slices whose width is a multiple of 8: slices 4 mod 8 columns wide (e.g. head_dim 12, 36, 100, 136, 200, 300) are refused (support is planned for a later release). | `UnsupportedConfigurationError` (a `ValueError`) in the forward, before the op does any work, naming the reason; calls without a backward and `snapshot_quant` `none` are not limited |
 | bf16 snapshots on a float32 bank (`snapshot_quant="bf16"`) on a call that may need a backward | the snapshot is saved in bfloat16, half the size of `none`'s float32 snapshot, on the same CUDA kernels as `none` for every head dim (by code reading). E.g. one SDM layer of `sdm_7B.yaml` (4 heads of 1024 columns, 64 writes per token) with a float32 bank at 128K tokens and batch 1 saves 137 GB of snapshots with `none` (float32), 69 GB with `bf16`, 34 GB with `fp8` and 17 GB with `int4` (computed as tokens x writes x head dims x bytes per element, not measured; fp8 / int4 add one float32 scale per row, about 0.1 GB). On a bfloat16 bank, `snapshot_quant="bf16"` changes nothing: bit-identical to `"none"` (measured on H100 and GB300) | `UnsupportedConfigurationError` (a `ValueError`) before the op does any work, for a call these kernels do not take (including snapshots of `2**31` rows or more); calls without a backward are not limited |
 | `snapshot_quant` on A100 / RTX GPUs | every supported GPU class runs the default `snapshot_quant` `none` on a bfloat16 bank, with no warning except on RTX GPUs. A100-class (sm_80: A100, A30, A800): every mode; tested on A100 with this release (training with unquantized, fp8 and int4 snapshots, and bf16 snapshots on a float32 bank). RTX (sm_86: RTX 30, A10, A40, A16, A2; sm_89: RTX 40, L4, L40, L40S, RTX 6000 Ada; sm_120: RTX 50, RTX PRO 6000 Blackwell): every mode, designed to run on the portable CUDA kernels (chunk_size <= 128); not tested on RTX hardware: each RTX GPU gets one `sparse_delta_memory.UntestedHardwareWarning` per process when the CUDA extensions first load, whatever the snapshot mode (by code reading); A100, H100, B200 and GB300 GPUs never emit it. Inference on these GPUs runs the unquantized path whatever `snapshot_quant` is set (measured on A100; for bf16 snapshots, by code reading) | the warning is a `UserWarning`: silence it with `warnings.filterwarnings("ignore", category=sparse_delta_memory.UntestedHardwareWarning)`; the limits of the other rows (quantized tail head dims, int4 slices 4 mod 8, head_dim above `2**20`, `chunk_size` above 128 on RTX GPUs) apply as stated there |
 | head_dim (`dim / num_heads`) | up to `2**20`; tested and tuned for 64..2048 | `UnsupportedConfigurationError` (a `ValueError`) before the op does any work, on every call |
@@ -263,11 +270,12 @@ and bf16 snapshots on a float32 bank, make the gradients approximate).
 
 ## CUDA graphs
 
-After the first calls, the training forward and backward do not synchronize with the host
-(check with `torch.cuda.set_sync_debug_mode("error")`), so a whole training step can be
-captured with `torch.cuda.graph`. Run the step eagerly at the exact shapes first: the first
-calls build the CUDA extensions, compile the Triton kernels and create a small counter per
-device.
+After the first calls, the training forward and backward without `cu_seqlens` do not synchronize
+with the host (check with `torch.cuda.set_sync_debug_mode("error")`), so a whole training step
+can be captured with `torch.cuda.graph`. With a CUDA `cu_seqlens`, each layer call synchronizes
+once (again under activation-checkpoint recompute), and a capture refuses document reset. Run
+the step eagerly at the exact shapes first: the first calls build the CUDA extensions, compile
+the Triton kernels and create a small counter per device.
 
 ```python
 # layer: a SparseDeltaMemory converted to bf16, in train mode.
