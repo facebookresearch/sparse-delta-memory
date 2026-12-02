@@ -1,4 +1,10 @@
-# Sparse-Delta-Memory (SDM)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/facebookresearch/sparse-delta-memory/main/assets/sdm_logo_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/facebookresearch/sparse-delta-memory/main/assets/sdm_logo_light.svg">
+    <img alt="Sparse Delta Memory" src="https://raw.githubusercontent.com/facebookresearch/sparse-delta-memory/main/assets/sdm_logo_light.svg" width="420">
+  </picture>
+</p>
 
 <!-- markdownlint-disable html -->
 <div align="center" style="line-height: 1;">
